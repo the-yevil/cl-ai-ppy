@@ -1,50 +1,103 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-APP_NAME="ClipboardManager"
-BUNDLE_ID="com.example.clipboardmanager"
-BUILD_DIR=".build/arm64-apple-macosx/release"
-APP_BUNDLE="${APP_NAME}.app"
+APP_NAME="${APP_NAME:-clAIppy}"
+DISPLAY_NAME="${DISPLAY_NAME:-cl(AI)ppy}"
+BUNDLE_ID="${BUNDLE_ID:-com.yevvinogradov.claippy}"
+VERSION="${VERSION:-1.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-2}"
+ARCH="${ARCH:-$(uname -m)}"
+ICON_SOURCE="${ICON_SOURCE:-Assets/AppIcon.png}"
 DMG_NAME="${APP_NAME}.dmg"
 
-echo "🔨 Building in release mode..."
-swift build -c release --arch arm64
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "${WORK_DIR}"' EXIT
 
-echo "📦 Creating .app bundle..."
-mkdir -p "${APP_BUNDLE}/Contents/MacOS"
+DMG_STAGING="${WORK_DIR}/dmg"
+APP_BUNDLE="${DMG_STAGING}/${APP_NAME}.app"
 
-echo "🚀 Copying binary..."
-cp "${BUILD_DIR}/${APP_NAME}" "${APP_BUNDLE}/Contents/MacOS/"
+echo "Building ${APP_NAME} (${VERSION}) in release mode for ${ARCH}..."
+if [ "${ARCH}" = "universal" ]; then
+    swift build -c release --arch arm64 --arch x86_64
+    BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+else
+    swift build -c release --arch "${ARCH}"
+    BIN_DIR="$(swift build -c release --arch "${ARCH}" --show-bin-path)"
+fi
+
+BINARY_PATH="${BIN_DIR}/${APP_NAME}"
+if [ ! -f "${BINARY_PATH}" ]; then
+    echo "Error: Built binary not found at ${BINARY_PATH}" >&2
+    exit 1
+fi
+
+echo "Creating ${APP_NAME}.app bundle..."
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+cp "${BINARY_PATH}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 
-echo "📝 Creating Info.plist..."
+ICON_PLIST_ENTRY=""
+if [ -f "${ICON_SOURCE}" ]; then
+    echo "Generating AppIcon.icns from ${ICON_SOURCE}..."
+    ICONSET_DIR="${WORK_DIR}/AppIcon.iconset"
+    mkdir -p "${ICONSET_DIR}"
+
+    for size in 16 32 128 256 512; do
+        sips -s format png -z "${size}" "${size}" "${ICON_SOURCE}" --out "${ICONSET_DIR}/icon_${size}x${size}.png" >/dev/null
+        double=$((size * 2))
+        sips -s format png -z "${double}" "${double}" "${ICON_SOURCE}" --out "${ICONSET_DIR}/icon_${size}x${size}@2x.png" >/dev/null
+    done
+
+    iconutil -c icns "${ICONSET_DIR}" -o "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+    ICON_PLIST_ENTRY=$'    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>'
+fi
+
 cat <<EOF > "${APP_BUNDLE}/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleDisplayName</key>
+    <string>${DISPLAY_NAME}</string>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
+${ICON_PLIST_ENTRY}
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
     <key>CFBundleName</key>
     <string>${APP_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>${VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
 </dict>
 </plist>
 EOF
 
-echo "💿 Creating .dmg..."
-if [ -f "${DMG_NAME}" ]; then
-    rm "${DMG_NAME}"
-fi
+echo "Ad-hoc signing ${APP_NAME}.app..."
+codesign --force --deep --sign - "${APP_BUNDLE}"
 
-hdiutil create -volname "${APP_NAME}" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_NAME}"
+echo "Creating ${DMG_NAME}..."
+ln -s /Applications "${DMG_STAGING}/Applications"
+rm -f "${DMG_NAME}"
+hdiutil create \
+    -volname "${DISPLAY_NAME}" \
+    -srcfolder "${DMG_STAGING}" \
+    -ov \
+    -format UDZO \
+    "${DMG_NAME}"
 
-echo "✅ Done! ${DMG_NAME} created."
+echo "Done! Created ${DMG_NAME}."
+echo "Tip: Drag ${APP_NAME}.app into Applications, then enable 'Launch at Login' from the popover."
