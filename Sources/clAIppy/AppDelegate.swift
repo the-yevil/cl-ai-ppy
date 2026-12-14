@@ -25,6 +25,10 @@ final class PopoverState: ObservableObject {
     @Published var activeDiff: DiffPair?
     @Published var activeAITransform: AITransformRequest?
     @Published var isShowingIgnoredApps: Bool = false
+    @Published var isShowingVaultServer: Bool = false
+    @Published var isShowingSettings: Bool = false
+    @Published var vaultServerTab: VaultServerTab = .vault
+    @Published var vaultDraft: VaultDraft?
 
     // Stitch Mode
     @Published var isStitchMode: Bool = false
@@ -32,7 +36,11 @@ final class PopoverState: ObservableObject {
     @Published var stitchSeparator: StitchSeparator = .newline
 
     var isShowingOverlayView: Bool {
-        activeDiff != nil || activeAITransform != nil || isShowingIgnoredApps
+        activeDiff != nil
+            || activeAITransform != nil
+            || isShowingIgnoredApps
+            || isShowingVaultServer
+            || isShowingSettings
     }
 
     func resetTransientState() {
@@ -42,6 +50,9 @@ final class PopoverState: ObservableObject {
         activeDiff = nil
         activeAITransform = nil
         isShowingIgnoredApps = false
+        isShowingVaultServer = false
+        isShowingSettings = false
+        vaultDraft = nil
         isStitchMode = false
         stitchedItemIDs = []
         focusTrigger = UUID()
@@ -51,6 +62,11 @@ final class PopoverState: ObservableObject {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let clipboardManager = ClipboardManager()
+    private let secretVaultManager = SecretVaultManager()
+    private lazy var agentServerManager = AgentServerManager(
+        clipboardManager: clipboardManager,
+        secretVault: secretVaultManager
+    )
     private let launchAtLoginManager = LaunchAtLoginManager()
     private let directPasteManager = DirectPasteManager()
     private let popoverState = PopoverState()
@@ -68,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        _ = agentServerManager
         setupStatusItem()
         setupPanel()
         setupGlobalHotKeys()
@@ -77,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         removeEventMonitors()
         hotKeyManager?.unregisterAll()
+        agentServerManager.stop()
         clipboardManager.stopMonitoring()
     }
 
@@ -131,6 +149,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let rootView = ClipboardPopoverView(
             clipboardManager: clipboardManager,
+            secretVaultManager: secretVaultManager,
+            agentServerManager: agentServerManager,
             launchAtLoginManager: launchAtLoginManager,
             directPasteManager: directPasteManager,
             state: popoverState,
@@ -154,6 +174,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onCopyTransformedText: { [weak self] text in
                 self?.copyRawTextAndDismiss(text)
+            },
+            onCopyWithoutDismissing: { [weak self] text in
+                self?.clipboardManager.copyRawText(text)
             },
             onCompleteStitch: { [weak self] in
                 self?.completeStitch()
@@ -456,6 +479,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else if popoverState.isShowingIgnoredApps {
                 popoverState.isShowingIgnoredApps = false
                 popoverState.focusTrigger = UUID()
+            } else if popoverState.isShowingVaultServer {
+                popoverState.isShowingVaultServer = false
+                popoverState.vaultDraft = nil
+                popoverState.focusTrigger = UUID()
+            } else if popoverState.isShowingSettings {
+                popoverState.isShowingSettings = false
+                popoverState.focusTrigger = UUID()
             } else if popoverState.isStitchMode {
                 popoverState.isStitchMode = false
                 popoverState.stitchedItemIDs = []
@@ -578,6 +608,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if !clipboardManager.history.isEmpty {
                     clearHistory()
                 }
+                return nil
+            }
+
+            // Cmd+,: open Settings
+            if event.charactersIgnoringModifiers == "," {
+                popoverState.isShowingSettings = true
                 return nil
             }
 

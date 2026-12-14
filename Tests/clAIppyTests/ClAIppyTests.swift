@@ -49,6 +49,7 @@ struct ClAIppyTests {
         let pasteboard = MockPasteboardClient()
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             captureInitialItem: false,
             startImmediately: false
@@ -68,6 +69,7 @@ struct ClAIppyTests {
         let pasteboard = MockPasteboardClient()
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             captureInitialItem: false,
             startImmediately: false
@@ -91,6 +93,7 @@ struct ClAIppyTests {
         let now = ValueBox(Date(timeIntervalSince1970: 1_000))
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             captureInitialItem: false,
             startImmediately: false,
@@ -117,6 +120,7 @@ struct ClAIppyTests {
         let pasteboard = MockPasteboardClient()
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             maxHistory: 4,
             maxImages: 2,
@@ -153,6 +157,7 @@ struct ClAIppyTests {
         let pasteboard = MockPasteboardClient()
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             captureInitialItem: false,
             startImmediately: false
@@ -177,6 +182,7 @@ struct ClAIppyTests {
         let currentApp = ValueBox(SourceAppInfo(name: "Terminal", bundleID: "com.apple.Terminal"))
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             captureInitialItem: false,
             startImmediately: false,
@@ -203,6 +209,7 @@ struct ClAIppyTests {
         let pasteboard = MockPasteboardClient()
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             captureInitialItem: false,
             startImmediately: false
@@ -265,6 +272,7 @@ struct ClAIppyTests {
         let now = ValueBox(Date(timeIntervalSince1970: 5_000))
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             secretExpirationInterval: 60,
             captureInitialItem: false,
@@ -316,6 +324,7 @@ struct ClAIppyTests {
         let pasteboard = MockPasteboardClient()
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             captureInitialItem: false,
             startImmediately: false
@@ -387,6 +396,7 @@ struct ClAIppyTests {
         let pasteboard = MockPasteboardClient()
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: makeEphemeralDefaults(),
             captureInitialItem: false,
             startImmediately: false
@@ -496,6 +506,7 @@ struct ClAIppyTests {
         let currentApp = ValueBox(SourceAppInfo(name: "Terminal", bundleID: "com.apple.Terminal"))
         let manager = ClipboardManager(
             pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
             userDefaults: defaults,
             captureInitialItem: false,
             startImmediately: false,
@@ -544,5 +555,347 @@ struct ClAIppyTests {
         } catch {
             Issue.record("Unexpected error: \(error)")
         }
+    }
+
+    // MARK: - Keychain Vault & Agent Server Tests
+
+    @Test("SecretVaultManager saves, lists masked previews, retrieves, deletes, and suggests names")
+    func secretVaultCRUDAndDraftSuggestion() throws {
+        let store = InMemorySecretVaultStore()
+        let vault = SecretVaultManager(store: store)
+
+        let saved = try vault.set(
+            name: "OPENAI_API_KEY",
+            value: "sk-proj-1234567890abcdef9a2f",
+            note: "Dev key"
+        )
+        #expect(saved.name == "OPENAI_API_KEY")
+        #expect(saved.maskedPreview.contains("••••9a2f"))
+        #expect(!saved.maskedPreview.contains("1234567890"))
+        #expect(vault.secrets.count == 1)
+
+        let fetched = try vault.get(name: "OPENAI_API_KEY")
+        #expect(fetched?.value == "sk-proj-1234567890abcdef9a2f")
+        #expect(fetched?.note == "Dev key")
+
+        try vault.delete(name: "OPENAI_API_KEY")
+        #expect(vault.secrets.isEmpty)
+        #expect(try vault.get(name: "OPENAI_API_KEY") == nil)
+
+        let envDraft = SecretVaultManager.suggestDraft(from: "STRIPE_KEY=\"sk_test_abcdef1234567890\"")
+        #expect(envDraft.name == "STRIPE_KEY")
+        #expect(envDraft.value == "sk_test_abcdef1234567890")
+
+        let ghDraft = SecretVaultManager.suggestDraft(from: "ghp_1234567890abcdefghij123456")
+        #expect(ghDraft.name == "GITHUB_TOKEN")
+    }
+
+    @Test("AgentServerRouter enforces Bearer token auth and loopback Host guard")
+    func agentServerSecurityGuards() {
+        let pasteboard = MockPasteboardClient()
+        let manager = ClipboardManager(
+            pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
+            userDefaults: makeEphemeralDefaults(),
+            captureInitialItem: false,
+            startImmediately: false
+        )
+        let vault = SecretVaultManager(store: InMemorySecretVaultStore())
+        let router = AgentServerRouter(
+            clipboardManager: manager,
+            secretVault: vault,
+            tokenProvider: { "test-secret-token" }
+        )
+
+        // Missing token -> 401
+        let unauth = router.handle(HTTPRequest(method: "GET", rawTarget: "/v1/health"))
+        #expect(unauth.statusCode == 401)
+
+        // Wrong token -> 401
+        let wrongToken = router.handle(HTTPRequest(
+            method: "GET",
+            rawTarget: "/v1/health",
+            headers: ["Authorization": "Bearer wrong-token"]
+        ))
+        #expect(wrongToken.statusCode == 401)
+
+        // Non-loopback Host header (DNS rebinding attempt) -> 403
+        let badHost = router.handle(HTTPRequest(
+            method: "GET",
+            rawTarget: "/v1/health",
+            headers: [
+                "Host": "evil.example.com:41923",
+                "Authorization": "Bearer test-secret-token"
+            ]
+        ))
+        #expect(badHost.statusCode == 403)
+
+        // Valid loopback Host + Bearer token -> 200
+        let ok = router.handle(HTTPRequest(
+            method: "GET",
+            rawTarget: "/v1/health",
+            headers: [
+                "Host": "127.0.0.1:41923",
+                "Authorization": "Bearer test-secret-token"
+            ]
+        ))
+        #expect(ok.statusCode == 200)
+    }
+
+    @Test("AgentServerRouter REST endpoints search history, redact secrets by default, and manage Vault")
+    func agentServerRESTEndpoints() throws {
+        let pasteboard = MockPasteboardClient()
+        let manager = ClipboardManager(
+            pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
+            userDefaults: makeEphemeralDefaults(),
+            captureInitialItem: false,
+            startImmediately: false,
+            frontmostAppProvider: { SourceAppInfo(name: "Terminal", bundleID: "com.apple.Terminal") }
+        )
+        let vault = SecretVaultManager(store: InMemorySecretVaultStore())
+        let token = "valid-token-123"
+        let router = AgentServerRouter(
+            clipboardManager: manager,
+            secretVault: vault,
+            tokenProvider: { token }
+        )
+        let authHeaders = ["Host": "127.0.0.1:41923", "Authorization": "Bearer \(token)"]
+
+        pasteboard.simulateCopy(.text("swift build -c release"))
+        manager.checkClipboard()
+        pasteboard.simulateCopy(.text("sk-proj-1234567890abcdef9a2f"))
+        manager.checkClipboard()
+
+        // Search history -> secret is redacted by default
+        let searchResp = router.handle(HTTPRequest(method: "GET", rawTarget: "/v1/history?q=sk-", headers: authHeaders))
+        #expect(searchResp.statusCode == 200)
+        let searchJSON = try JSONSerialization.jsonObject(with: searchResp.body) as? [String: Any]
+        let items = searchJSON?["items"] as? [[String: Any]]
+        #expect(items?.count == 1)
+        #expect(items?.first?["redacted"] as? Bool == true)
+        #expect((items?.first?["text"] as? String)?.contains("••••9a2f") == true)
+
+        // Copy to clipboard via POST /v1/clipboard
+        let copyBody = try JSONSerialization.data(withJSONObject: ["text": "hello from agent"])
+        let copyResp = router.handle(HTTPRequest(method: "POST", rawTarget: "/v1/clipboard", headers: authHeaders, body: copyBody))
+        #expect(copyResp.statusCode == 200)
+        #expect(pasteboard.writtenContents.last == .text("hello from agent"))
+
+        // Vault PUT -> GET list (masked) -> GET single (raw) -> DELETE
+        let putBody = try JSONSerialization.data(withJSONObject: ["value": "ghp_1234567890abcdefghij9999", "note": "CI"])
+        let putResp = router.handle(HTTPRequest(method: "PUT", rawTarget: "/v1/secrets/GH_TOKEN", headers: authHeaders, body: putBody))
+        #expect(putResp.statusCode == 200)
+
+        let listResp = router.handle(HTTPRequest(method: "GET", rawTarget: "/v1/secrets", headers: authHeaders))
+        let listJSON = try JSONSerialization.jsonObject(with: listResp.body) as? [String: Any]
+        let secretsList = listJSON?["secrets"] as? [[String: Any]]
+        #expect(secretsList?.count == 1)
+        #expect(secretsList?.first?["value"] == nil)
+
+        let getResp = router.handle(HTTPRequest(method: "GET", rawTarget: "/v1/secrets/GH_TOKEN", headers: authHeaders))
+        let getJSON = try JSONSerialization.jsonObject(with: getResp.body) as? [String: Any]
+        #expect(getJSON?["value"] as? String == "ghp_1234567890abcdefghij9999")
+
+        let delResp = router.handle(HTTPRequest(method: "DELETE", rawTarget: "/v1/secrets/GH_TOKEN", headers: authHeaders))
+        #expect(delResp.statusCode == 200)
+        #expect(vault.secrets.isEmpty)
+    }
+
+    @Test("AgentServerRouter MCP endpoint supports initialize, tools/list, and tools/call")
+    func agentServerMCPEndpoint() throws {
+        let pasteboard = MockPasteboardClient()
+        let manager = ClipboardManager(
+            pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
+            userDefaults: makeEphemeralDefaults(),
+            captureInitialItem: false,
+            startImmediately: false
+        )
+        let vault = SecretVaultManager(store: InMemorySecretVaultStore())
+        let token = "mcp-token-xyz"
+        let router = AgentServerRouter(
+            clipboardManager: manager,
+            secretVault: vault,
+            tokenProvider: { token }
+        )
+        let headers = ["Host": "localhost:41923", "Authorization": "Bearer \(token)"]
+
+        func sendRPC(_ payload: [String: Any]) throws -> (HTTPResponse, [String: Any]?) {
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let resp = router.handle(HTTPRequest(method: "POST", rawTarget: "/mcp", headers: headers, body: body))
+            let json = resp.body.isEmpty ? nil : (try JSONSerialization.jsonObject(with: resp.body) as? [String: Any])
+            return (resp, json)
+        }
+
+        // initialize
+        let (initResp, initJSON) = try sendRPC(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": [:]])
+        #expect(initResp.statusCode == 200)
+        let initResult = initJSON?["result"] as? [String: Any]
+        let serverInfo = initResult?["serverInfo"] as? [String: Any]
+        #expect(serverInfo?["name"] as? String == "clAIppy")
+
+        // tools/list
+        let (_, listJSON) = try sendRPC(["jsonrpc": "2.0", "id": 2, "method": "tools/list"])
+        let tools = (listJSON?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
+        #expect(tools?.count == 7)
+
+        // tools/call: set_secret -> get_secret
+        let (_, setJSON) = try sendRPC([
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": [
+                "name": "set_secret",
+                "arguments": ["name": "API_TOKEN", "value": "secret-val-42"]
+            ]
+        ])
+        let setResult = setJSON?["result"] as? [String: Any]
+        #expect(setResult?["isError"] as? Bool == false)
+
+        let (_, getJSON) = try sendRPC([
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": [
+                "name": "get_secret",
+                "arguments": ["name": "API_TOKEN"]
+            ]
+        ])
+        let getContent = ((getJSON?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String
+        #expect(getContent?.contains("secret-val-42") == true)
+    }
+
+    @Test("HTTPRequest.parse decodes HTTP/1.1 request line, headers, query params, and body")
+    func httpRequestParsing() {
+        let raw = "POST /v1/clipboard?source=agent HTTP/1.1\r\nHost: 127.0.0.1:41923\r\nAuthorization: Bearer abc\r\nContent-Length: 16\r\n\r\n{\"text\":\"hello\"}"
+        let parsed = HTTPRequest.parse(from: Data(raw.utf8))
+
+        #expect(parsed?.method == "POST")
+        #expect(parsed?.path == "/v1/clipboard")
+        #expect(parsed?.queryItems["source"] == "agent")
+        #expect(parsed?.headers["authorization"] == "Bearer abc")
+        #expect(String(data: parsed?.body ?? Data(), encoding: .utf8) == "{\"text\":\"hello\"}")
+    }
+
+    // MARK: - Retention & Disk Persistence Tests
+
+    @Test("Default retention is 7 days for images and 30 days for text/files, and can be changed in settings")
+    func retentionDefaultsAndExpiration() {
+        let pasteboard = MockPasteboardClient()
+        let defaults = makeEphemeralDefaults()
+        let store = InMemoryHistoryStore()
+        let day: TimeInterval = 24 * 60 * 60
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let now = ValueBox(baseDate)
+
+        let manager = ClipboardManager(
+            pasteboard: pasteboard,
+            historyStore: store,
+            userDefaults: defaults,
+            captureInitialItem: false,
+            startImmediately: false,
+            dateProvider: { now.value }
+        )
+
+        #expect(manager.persistHistory == true)
+        #expect(manager.imageRetention == .sevenDays)
+        #expect(manager.itemRetention == .thirtyDays)
+
+        // Day 0: copy a text item and an image
+        pasteboard.simulateCopy(.text("remember this note"))
+        manager.checkClipboard()
+        let oldImg = ImagePayload(pngData: Data([0x89, 0x50, 0x4E, 0x47, 0x01]), pixelWidth: 100, pixelHeight: 100)
+        pasteboard.simulateCopy(.image(oldImg))
+        manager.checkClipboard()
+
+        // Day 5: copy a newer image
+        now.value = baseDate.addingTimeInterval(5 * day)
+        let recentImg = ImagePayload(pngData: Data([0x89, 0x50, 0x4E, 0x47, 0x02]), pixelWidth: 200, pixelHeight: 200)
+        pasteboard.simulateCopy(.image(recentImg))
+        manager.checkClipboard()
+        #expect(manager.history.count == 3)
+
+        // Day 8: oldImg (8 days old) expires under 7-day image rule; recentImg (3 days old) and text (8 days old) remain
+        now.value = baseDate.addingTimeInterval(8 * day)
+        manager.checkClipboard()
+        #expect(manager.history.map(\.content) == [.image(recentImg), .text("remember this note")])
+
+        // Day 31: text (31 days old) expires under 30-day default rule; recentImg (26 days old) also expired
+        now.value = baseDate.addingTimeInterval(31 * day)
+        manager.checkClipboard()
+        #expect(manager.history.isEmpty)
+
+        // User updates retention settings -> persisted in UserDefaults and applied immediately
+        now.value = baseDate.addingTimeInterval(40 * day)
+        pasteboard.simulateCopy(.text("short lived"))
+        manager.checkClipboard()
+        now.value = baseDate.addingTimeInterval(42 * day) // 2 days later
+        manager.setItemRetention(.oneDay)
+        #expect(manager.history.isEmpty)
+
+        manager.setImageRetention(.forever)
+        let reloaded = ClipboardManager(
+            pasteboard: MockPasteboardClient(),
+            historyStore: store,
+            userDefaults: defaults,
+            captureInitialItem: false,
+            startImmediately: false,
+            dateProvider: { now.value }
+        )
+        #expect(reloaded.itemRetention == .oneDay)
+        #expect(reloaded.imageRetention == .forever)
+    }
+
+    @Test("FileHistoryStore persists text/files/images, skips secrets, and garbage-collects deleted images")
+    func fileHistoryStoreRoundTripAndSecurity() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("claippy-history-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = FileHistoryStore(directoryURL: tempDir)
+        let pasteboard = MockPasteboardClient()
+        let defaults = makeEphemeralDefaults()
+
+        let manager = ClipboardManager(
+            pasteboard: pasteboard,
+            historyStore: store,
+            userDefaults: defaults,
+            captureInitialItem: false,
+            startImmediately: false
+        )
+
+        pasteboard.simulateCopy(.text("https://example.com?utm_source=test"))
+        manager.checkClipboard()
+        pasteboard.simulateCopy(.text("sk-proj-1234567890abcdef9a2f")) // secret -> must NOT be saved to disk
+        manager.checkClipboard()
+        let img = ImagePayload(pngData: Data([0x01, 0x02, 0x03, 0x04]), pixelWidth: 64, pixelHeight: 64)
+        pasteboard.simulateCopy(.image(img))
+        manager.checkClipboard()
+
+        #expect(manager.history.count == 3)
+        #expect(store.diskUsageBytes() > 0)
+
+        // Reload in a fresh ClipboardManager -> secret is absent, text (with pipes) & image are restored
+        let reloaded = ClipboardManager(
+            pasteboard: MockPasteboardClient(),
+            historyStore: store,
+            userDefaults: defaults,
+            captureInitialItem: false,
+            startImmediately: false
+        )
+        #expect(reloaded.history.count == 2)
+        #expect(reloaded.history.contains { $0.isSecret } == false)
+        #expect(reloaded.history.first?.content == .image(img))
+        #expect(reloaded.history.last?.pipeAnalysis?.badgeLabel == "URL")
+
+        // Removing the image cleans up its PNG file on disk
+        let imagesDir = tempDir.appendingPathComponent("images", isDirectory: true)
+        let filesBefore = try FileManager.default.contentsOfDirectory(atPath: imagesDir.path)
+        #expect(filesBefore.count == 1)
+
+        reloaded.remove(reloaded.history[0])
+        let filesAfter = try FileManager.default.contentsOfDirectory(atPath: imagesDir.path)
+        #expect(filesAfter.isEmpty)
     }
 }

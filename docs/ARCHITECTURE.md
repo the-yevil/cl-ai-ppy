@@ -16,8 +16,13 @@ clipboard-manager/
 │   ├── clAIppyCore/                       # Testable library target (zero UI coupling)
 │   │   ├── ClipboardItem.swift            # Models: ClipboardItem, ClipboardContent, ImagePayload
 │   │   ├── PasteboardClient.swift         # PasteboardClient protocol & SystemPasteboardClient
-│   │   ├── ClipboardManager.swift         # @MainActor monitor, history, Secret Shield, FIFO Queue, ignore list
+│   │   ├── HistoryStore.swift             # Disk persistence (FileHistoryStore) & RetentionPeriod rules
+│   │   ├── ClipboardManager.swift         # @MainActor monitor, history, retention, Secret Shield, FIFO Queue, ignore list
 │   │   ├── SecretDetector.swift           # Local regex secret detection & masking
+│   │   ├── SecretVault.swift              # macOS Keychain-backed SecretVaultStore & SecretVaultManager
+│   │   ├── AgentServerRouter.swift        # HTTP/1.1 parser, REST v1 router, & MCP JSON-RPC 2.0 handler
+│   │   ├── AgentHTTPServer.swift          # Loopback-only Network.framework NWListener & discovery file
+│   │   ├── MCPStdioBridge.swift           # Headless `clAIppy --mcp` stdio-to-HTTP JSON-RPC bridge
 │   │   ├── ClipboardDiff.swift            # LCS word/line diff engine & unified diff export
 │   │   ├── ClipboardTransformer.swift     # Smart Clipboard Pipes (URL, JSON, Date, Color, List)
 │   │   ├── ClipboardStitcher.swift        # Multi-clip merge engine
@@ -26,16 +31,19 @@ clipboard-manager/
 │   │   ├── DirectPasteManager.swift       # Optional Accessibility CGEvent Cmd+V helper
 │   │   └── LaunchAtLoginManager.swift     # SMAppService.mainApp wrapper
 │   └── clAIppy/                           # Thin macOS executable UI target
-│       ├── ClAIppyApp.swift               # @main SwiftUI entry point
+│       ├── main.swift                     # Entry point: routes `--mcp` to MCPStdioBridge or launches GUI
+│       ├── ClAIppyApp.swift               # SwiftUI App wrapper
 │       ├── AppDelegate.swift              # NSStatusItem, ClipboardPanel, hotkeys, keyboard event monitor
 │       ├── ClipboardPanel.swift           # Borderless floating NSPanel
 │       ├── ClipboardPopoverView.swift     # Main popover UI, toolbar, rows, ThumbnailCache
 │       ├── ClipboardDiffView.swift        # Inline Word/Line diff viewer
 │       ├── AITransformView.swift          # Inline on-device AI preview & preset switcher
-│       └── IgnoredAppsView.swift          # Per-app ignore list manager
+│       ├── IgnoredAppsView.swift          # Per-app ignore list manager
+│       ├── VaultAndServerView.swift       # Keychain Secret Vault & Agent Server management UI
+│       └── SettingsView.swift             # Storage retention, startup, Direct Paste, & privacy settings
 ├── Tests/
 │   └── clAIppyTests/
-│       └── ClAIppyTests.swift             # 22 Swift Testing unit tests using MockPasteboardClient
+│       └── ClAIppyTests.swift             # 29 Swift Testing unit tests using mocks & in-memory stores
 └── docs/
     ├── FEATURES.md
     └── ARCHITECTURE.md

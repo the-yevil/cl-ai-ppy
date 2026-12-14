@@ -34,20 +34,30 @@ public struct IgnoredAppEntry: Identifiable, Codable, Equatable, Hashable, Senda
 
 @MainActor
 public final class ClipboardManager: ObservableObject {
+    public static let defaultImageRetention: RetentionPeriod = .sevenDays
+    public static let defaultItemRetention: RetentionPeriod = .thirtyDays
+
     private static let autoExpireSecretsKey = "com.claippy.autoExpireSecrets"
     private static let ignoredAppsKey = "com.claippy.ignoredApps"
+    private static let persistHistoryKey = "com.claippy.persistHistory"
+    private static let imageRetentionDaysKey = "com.claippy.imageRetentionDays"
+    private static let itemRetentionDaysKey = "com.claippy.itemRetentionDays"
 
     @Published public private(set) var history: [ClipboardItem] = []
     @Published public private(set) var isQueueModeEnabled: Bool = false
     @Published public private(set) var queue: [ClipboardItem] = []
     @Published public private(set) var autoExpireSecrets: Bool
     @Published public private(set) var ignoredApps: [IgnoredAppEntry] = []
+    @Published public private(set) var persistHistory: Bool
+    @Published public private(set) var imageRetention: RetentionPeriod
+    @Published public private(set) var itemRetention: RetentionPeriod
 
     public let maxHistory: Int
     public let maxImages: Int
     public let secretExpirationInterval: TimeInterval
 
     private let pasteboard: PasteboardClient
+    private let historyStore: HistoryStore
     private let userDefaults: UserDefaults
     private let pollInterval: TimeInterval
     private let frontmostAppProvider: @MainActor () -> SourceAppInfo
@@ -58,9 +68,10 @@ public final class ClipboardManager: ObservableObject {
 
     public init(
         pasteboard: PasteboardClient = SystemPasteboardClient(),
+        historyStore: HistoryStore = FileHistoryStore(),
         userDefaults: UserDefaults = .standard,
-        maxHistory: Int = 50,
-        maxImages: Int = 15,
+        maxHistory: Int = 200,
+        maxImages: Int = 50,
         secretExpirationInterval: TimeInterval = 60,
         pollInterval: TimeInterval = 0.5,
         captureInitialItem: Bool = true,
@@ -69,6 +80,7 @@ public final class ClipboardManager: ObservableObject {
         dateProvider: @escaping () -> Date = Date.init
     ) {
         self.pasteboard = pasteboard
+        self.historyStore = historyStore
         self.userDefaults = userDefaults
         self.maxHistory = max(1, maxHistory)
         self.maxImages = max(0, maxImages)
@@ -84,9 +96,38 @@ public final class ClipboardManager: ObservableObject {
             self.autoExpireSecrets = userDefaults.bool(forKey: Self.autoExpireSecretsKey)
         }
 
+        if userDefaults.object(forKey: Self.persistHistoryKey) == nil {
+            self.persistHistory = true
+        } else {
+            self.persistHistory = userDefaults.bool(forKey: Self.persistHistoryKey)
+        }
+
+        if let storedImgDays = userDefaults.object(forKey: Self.imageRetentionDaysKey) as? Int,
+           let parsed = RetentionPeriod(rawValue: storedImgDays) {
+            self.imageRetention = parsed
+        } else {
+            self.imageRetention = Self.defaultImageRetention
+        }
+
+        if let storedItemDays = userDefaults.object(forKey: Self.itemRetentionDaysKey) as? Int,
+           let parsed = RetentionPeriod(rawValue: storedItemDays) {
+            self.itemRetention = parsed
+        } else {
+            self.itemRetention = Self.defaultItemRetention
+        }
+
         if let data = userDefaults.data(forKey: Self.ignoredAppsKey),
            let decoded = try? JSONDecoder().decode([IgnoredAppEntry].self, from: data) {
             self.ignoredApps = decoded
+        }
+
+        if self.persistHistory {
+            self.history = historyStore.load()
+            let removed = purgeExpiredItemsInternal()
+            enforceLimits()
+            if removed {
+                persistHistoryIfNeeded()
+            }
         }
 
         if captureInitialItem {
@@ -116,12 +157,81 @@ public final class ClipboardManager: ObservableObject {
     }
 
     public func checkClipboard() {
-        purgeExpiredSecrets()
+        purgeExpiredItems()
 
         let currentChangeCount = pasteboard.changeCount
         guard currentChangeCount != lastChangeCount else { return }
         lastChangeCount = currentChangeCount
         captureCurrentPasteboardIfEligible()
+    }
+
+    // MARK: - Retention & Persistence Settings
+
+    public var historyDiskUsageString: String {
+        let bytes = historyStore.diskUsageBytes()
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    public func setPersistHistory(_ enabled: Bool) {
+        persistHistory = enabled
+        userDefaults.set(enabled, forKey: Self.persistHistoryKey)
+        if enabled {
+            persistHistoryIfNeeded()
+        } else {
+            historyStore.clear()
+        }
+    }
+
+    public func setImageRetention(_ period: RetentionPeriod) {
+        imageRetention = period
+        userDefaults.set(period.rawValue, forKey: Self.imageRetentionDaysKey)
+        purgeExpiredItems()
+    }
+
+    public func setItemRetention(_ period: RetentionPeriod) {
+        itemRetention = period
+        userDefaults.set(period.rawValue, forKey: Self.itemRetentionDaysKey)
+        purgeExpiredItems()
+    }
+
+    public func purgeExpiredItems() {
+        if purgeExpiredItemsInternal() {
+            persistHistoryIfNeeded()
+        }
+    }
+
+    @discardableResult
+    private func purgeExpiredItemsInternal() -> Bool {
+        let now = dateProvider()
+
+        let shouldDrop: (ClipboardItem) -> Bool = { [imageRetention, itemRetention] item in
+            if item.secretInfo?.isExpired(at: now) == true {
+                return true
+            }
+            let age = now.timeIntervalSince(item.copiedAt)
+            if item.content.isImage {
+                if let maxAge = imageRetention.timeInterval, age >= maxAge {
+                    return true
+                }
+            } else {
+                if let maxAge = itemRetention.timeInterval, age >= maxAge {
+                    return true
+                }
+            }
+            return false
+        }
+
+        let hasExpired = history.contains(where: shouldDrop) || queue.contains(where: shouldDrop)
+        guard hasExpired else { return false }
+
+        history.removeAll(where: shouldDrop)
+        queue.removeAll(where: shouldDrop)
+        return true
+    }
+
+    private func persistHistoryIfNeeded() {
+        guard persistHistory else { return }
+        historyStore.save(history)
     }
 
     // MARK: - Source-App Ignore List & Filtering
@@ -158,6 +268,7 @@ public final class ClipboardManager: ObservableObject {
         }
 
         if removeExisting {
+            let beforeCount = history.count
             history.removeAll { item in
                 item.sourceAppBundleID?.caseInsensitiveCompare(bundleID) == .orderedSame
                     || item.sourceAppName?.caseInsensitiveCompare(displayName) == .orderedSame
@@ -165,6 +276,9 @@ public final class ClipboardManager: ObservableObject {
             queue.removeAll { item in
                 item.sourceAppBundleID?.caseInsensitiveCompare(bundleID) == .orderedSame
                     || item.sourceAppName?.caseInsensitiveCompare(displayName) == .orderedSame
+            }
+            if history.count != beforeCount {
+                persistHistoryIfNeeded()
             }
         }
     }
@@ -188,13 +302,7 @@ public final class ClipboardManager: ObservableObject {
     }
 
     public func purgeExpiredSecrets() {
-        let now = dateProvider()
-        let hasExpired = history.contains { $0.secretInfo?.isExpired(at: now) == true }
-            || queue.contains { $0.secretInfo?.isExpired(at: now) == true }
-        guard hasExpired else { return }
-
-        history.removeAll { $0.secretInfo?.isExpired(at: now) == true }
-        queue.removeAll { $0.secretInfo?.isExpired(at: now) == true }
+        purgeExpiredItems()
     }
 
     public func keepSecret(_ item: ClipboardItem) {
@@ -243,6 +351,7 @@ public final class ClipboardManager: ObservableObject {
                 pipeAnalysis: existing.pipeAnalysis
             )
             history.insert(promoted, at: 0)
+            persistHistoryIfNeeded()
         }
     }
 
@@ -254,10 +363,12 @@ public final class ClipboardManager: ObservableObject {
     public func remove(_ item: ClipboardItem) {
         history.removeAll { $0.id == item.id }
         queue.removeAll { $0.id == item.id }
+        persistHistoryIfNeeded()
     }
 
     public func clearHistory() {
         history.removeAll()
+        historyStore.clear()
     }
 
     public func filteredHistory(
@@ -301,7 +412,7 @@ public final class ClipboardManager: ObservableObject {
     /// and returns the popped item (or `nil` if the queue is empty).
     @discardableResult
     public func popNextFromQueue() -> ClipboardItem? {
-        purgeExpiredSecrets()
+        purgeExpiredItems()
         guard !queue.isEmpty else { return nil }
 
         let nextItem = queue.removeFirst()
@@ -371,6 +482,7 @@ public final class ClipboardManager: ObservableObject {
         history.insert(item, at: 0)
 
         enforceLimits()
+        persistHistoryIfNeeded()
         return item
     }
 

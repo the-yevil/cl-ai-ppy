@@ -20,7 +20,7 @@
 ### Everyday Basics
 - **Menu Bar & Global Hotkey (`⌘⇧V`):** Summon the floating searchable popover from any app without reaching for the mouse.
 - **Type-to-Filter Search & Keyboard Navigation:** Search across text, filenames, images, secret types, and source app names; pick items with `↑`/`↓` + `↵` or `⌘1`–`⌘9`.
-- **Rich Clipboard Support:** Preserves exact indentation/whitespace for text, captures PNG/TIFF screenshots with cached thumbnails & dimensions, and handles copied Finder files with native icons.
+- **Rich Clipboard Support & Configurable Retention:** Preserves exact indentation/whitespace for text, captures PNG/TIFF screenshots with cached thumbnails & dimensions, and handles copied Finder files with native icons. Persists non-secret history across restarts with sensible defaults (**7 days** for images, **30 days** for text & files) customizable in **Settings** (`⌘,`).
 - **Direct Paste (Optional):** Automatically pastes your selection straight back into the previously active app (uses macOS Accessibility permission).
 - **Launch at Login:** Start automatically on boot via native macOS `SMAppService`.
 
@@ -37,6 +37,7 @@
 - **Stitch Mode:** Toggle **Stitch** (`⌘S`), click 2+ clips in order, and merge them with **Newlines**, **Blank Line**, **Bullets**, **Commas**, or a **Code Block**.
 - **Source-App Filtering & Per-App Ignore List:** Filter clips by source app in one click (`All Apps | Terminal | Safari | …`), and ignore sensitive apps permanently (with built-in presets for 1Password, Keychain Access, Passwords, Bitwarden, and KeePassXC).
 - **On-Device Offline AI Transforms (macOS 26+):** Powered by Apple's `FoundationModels` framework — *Fix Broken Line Wraps*, *Turn into Markdown Table*, *Extract Action Items*, *Extract Core Error / Code*, and *Summarize Concisely* with zero cloud calls or API keys.
+- **Keychain Secret Vault & Local Agent Server (REST + MCP):** Save named secrets (e.g. `OPENAI_API_KEY`, `GITHUB_TOKEN`) encrypted in macOS Keychain right from any clipboard row, and expose a loopback-only (`127.0.0.1:41923`) Bearer-authenticated **REST API + MCP server** (`POST /mcp` and `clAIppy --mcp` stdio bridge) so AI agents (Antigravity, Claude Code, Cursor, scripts) can search clipboard history or read/write secrets cleanly.
 
 See **[docs/FEATURES.md](docs/FEATURES.md)** for full examples and walkthroughs of every feature.
 
@@ -56,6 +57,7 @@ See **[docs/FEATURES.md](docs/FEATURES.md)** for full examples and walkthroughs 
 | `⌘S` | Popover | Toggle Stitch Mode |
 | `⌘D` | Popover | Instant Diff (selected / latest two text items) |
 | `⌘⌫` | Popover | Delete highlighted item |
+| `⌘,` | Popover | Open Settings (storage retention, startup, privacy) |
 | `⌘K` | Popover | Clear history |
 | `Esc` | Popover | Step back (overlay → mode → search → filter → close) |
 | `⌘Q` | Popover | Quit cl(AI)ppy |

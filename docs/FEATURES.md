@@ -14,6 +14,7 @@
 6. [Stitch Mode (Combine Clips)](#6-stitch-mode-combine-clips)
 7. [Source-App Filtering & Per-App Ignore List](#7-source-app-filtering--per-app-ignore-list)
 8. [On-Device Offline AI Transforms (macOS 26+)](#8-on-device-offline-ai-transforms-macos-26)
+9. [Keychain Secret Vault & Local Agent Server (REST + MCP)](#9-keychain-secret-vault--local-agent-server-rest--mcp)
 
 ---
 
@@ -45,6 +46,15 @@ Enable **Direct Paste** in the popover footer to paste your chosen item straight
 1. Check **Direct Paste**.
 2. Click **Grant…** when prompted to enable Accessibility access in **System Settings → Privacy & Security → Accessibility**.
 3. When Direct Paste is off (or permission isn't granted), selecting an item still copies it and switches focus back to your previous app so you can press `⌘V` immediately.
+
+### Storage & Retention Settings (`⌘,`)
+Click the gear icon (`⚙`) in the footer or press **`⌘,`** inside the popover to open **Settings**:
+* **Persistent Local Storage (On by default):** Non-secret history survives restarts in `~/Library/Application Support/clAIppy/history/` (`0700` directory, `0600` files), with images stored as deduplicated `.png` files and automatically garbage-collected when deleted or expired.
+* **Default Retention Periods:**
+  * **Images:** **7 days** (configurable: `1 Day`, `3 Days`, `7 Days`, `14 Days`, `30 Days`, `90 Days`, or `Forever`)
+  * **Text & Files:** **30 days** (configurable: `1 Day`, `3 Days`, `7 Days`, `14 Days`, `30 Days`, `90 Days`, or `Forever`)
+* **Secrets Never Touch Disk:** Detected Secret Shield entries stay strictly in memory and are excluded from disk persistence (use **Keychain Vault** to store secrets encrypted in macOS Keychain).
+* Toggle **Save History Across Restarts** off at any time to switch to in-memory-only mode and wipe the disk cache immediately.
 
 ### Launch at Login
 Check **Launch at Login** in the popover footer to start cl(AI)ppy automatically when your Mac boots (powered by macOS `SMAppService.mainApp`).
@@ -194,3 +204,38 @@ On Macs running **macOS 26 (Tahoe) or later** with Apple Intelligence enabled, c
   * **Summarize Concisely** — condenses long text into 1–3 factual bullets
 * **Graceful Compatibility:** Guarded with `#if canImport(FoundationModels)` and `@available(macOS 26.0, *)`, so the app continues to build and run cleanly on macOS 13–25.
 * **Secret Safety:** If triggered on a Secret Shield item, only the **redacted** text is passed into the prompt.
+
+---
+
+## 9. Keychain Secret Vault & Local Agent Server (REST + MCP)
+
+Turn **cl(AI)ppy** into a local clipboard & secret hub for AI coding agents (Antigravity, Claude Code, Cursor, Codex, Gemini CLI) and shell scripts.
+
+### macOS Keychain Secret Vault
+Click the **key icon (`🔑`)** in the toolbar to open **Secret Vault**:
+* **Encrypted Storage:** Named secrets (e.g., `OPENAI_API_KEY`, `GITHUB_TOKEN`) are stored in macOS Keychain (`kSecClassGenericPassword`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) — never written in plain text.
+* **One-Click Save from Clipboard:** Click the key icon on any detected secret row (or **Save to Keychain Vault…** from any text row's menu). cl(AI)ppy automatically suggests a name and strips `KEY=VALUE` wrappers for you.
+* **Masked List Previews:** The Vault list shows only masked previews (`sk-••••9a2f`) until you copy or fetch a specific secret by name.
+
+### Local Agent Server (`127.0.0.1:41923`)
+Switch to the **Agent Server** tab and toggle it on:
+* **Loopback-Only & Authenticated:** Binds strictly to `127.0.0.1`, validates loopback `Host` headers to prevent DNS rebinding, and requires a 256-bit `Authorization: Bearer <token>` on every request (one-click **Copy** and **Rotate** in the UI).
+* **Dual Interface (REST + MCP):**
+
+#### REST Endpoints
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/v1/health` | Server status, version, history/vault/queue counts |
+| `GET` | `/v1/history?q=&app=&limit=20&include_secrets=false` | Search clipboard history (secrets redacted by default) |
+| `GET` | `/v1/history/:id?raw=false` | Fetch a single clipboard item by UUID |
+| `POST` | `/v1/clipboard` | Write `{ "text": "..." }` onto the macOS clipboard |
+| `GET` | `/v1/secrets` | List Vault secret names, notes, and masked previews |
+| `GET` | `/v1/secrets/:name` | Retrieve a named secret's value from Keychain |
+| `PUT` | `/v1/secrets/:name` | Create or update `{ "value": "...", "note": "..." }` |
+| `DELETE` | `/v1/secrets/:name` | Delete a named secret from Keychain |
+
+#### Built-in MCP Server (HTTP & stdio)
+Exposes 7 MCP tools (`search_clipboard`, `get_clipboard_item`, `copy_to_clipboard`, `list_secrets`, `get_secret`, `set_secret`, `delete_secret`):
+
+* **Streamable HTTP MCP (`POST /mcp`):** Click **Copy MCP (HTTP)** in the Agent Server tab.
+* **stdio MCP (`clAIppy --mcp`):** Click **Copy MCP (stdio)** — launches a headless bridge that auto-discovers the running app's port and Bearer token from `~/Library/Application Support/clAIppy/server.json` (`0600` permissions), so no token needs to be hardcoded in your MCP config.

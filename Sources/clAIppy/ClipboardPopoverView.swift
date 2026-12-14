@@ -4,6 +4,8 @@ import SwiftUI
 
 struct ClipboardPopoverView: View {
     @ObservedObject var clipboardManager: ClipboardManager
+    @ObservedObject var secretVaultManager: SecretVaultManager
+    @ObservedObject var agentServerManager: AgentServerManager
     @ObservedObject var launchAtLoginManager: LaunchAtLoginManager
     @ObservedObject var directPasteManager: DirectPasteManager
     @ObservedObject var state: PopoverState
@@ -15,6 +17,7 @@ struct ClipboardPopoverView: View {
     let onPopNextQueue: () -> Void
     let onStartQuickDiff: () -> Void
     let onCopyTransformedText: (String) -> Void
+    let onCopyWithoutDismissing: (String) -> Void
     let onCompleteStitch: () -> Void
     let onClearHistory: () -> Void
     let onQuit: () -> Void
@@ -66,6 +69,40 @@ struct ClipboardPopoverView: View {
                     clipboardManager: clipboardManager,
                     onBack: {
                         state.isShowingIgnoredApps = false
+                        state.focusTrigger = UUID()
+                    }
+                )
+            } else if state.isShowingVaultServer {
+                VaultAndServerView(
+                    secretVault: secretVaultManager,
+                    agentServer: agentServerManager,
+                    initialTab: state.vaultServerTab,
+                    draft: state.vaultDraft,
+                    onBack: {
+                        state.isShowingVaultServer = false
+                        state.vaultDraft = nil
+                        state.focusTrigger = UUID()
+                    },
+                    onCopyText: onCopyWithoutDismissing
+                )
+            } else if state.isShowingSettings {
+                SettingsView(
+                    clipboardManager: clipboardManager,
+                    launchAtLoginManager: launchAtLoginManager,
+                    directPasteManager: directPasteManager,
+                    agentServerManager: agentServerManager,
+                    onOpenIgnoredApps: {
+                        state.isShowingSettings = false
+                        state.isShowingIgnoredApps = true
+                    },
+                    onOpenVaultServer: {
+                        state.isShowingSettings = false
+                        state.vaultDraft = nil
+                        state.vaultServerTab = .server
+                        state.isShowingVaultServer = true
+                    },
+                    onBack: {
+                        state.isShowingSettings = false
                         state.focusTrigger = UUID()
                     }
                 )
@@ -253,6 +290,32 @@ struct ClipboardPopoverView: View {
             }
             .buttonStyle(.plain)
             .help("Auto-expire detected API keys, tokens, and secrets after 60 seconds")
+
+            Button {
+                state.vaultDraft = nil
+                state.vaultServerTab = .vault
+                state.isShowingVaultServer = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 10))
+                    if agentServerManager.isRunning {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .foregroundStyle(agentServerManager.isRunning ? Color.primary : Color.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(
+                agentServerManager.isRunning
+                    ? "Secret Vault & Agent Server (running on \(agentServerManager.baseURLString))"
+                    : "Secret Vault & Local Agent Server"
+            )
 
             Button {
                 state.isShowingIgnoredApps = true
@@ -514,9 +577,17 @@ struct ClipboardPopoverView: View {
                                     isStitchMode: state.isStitchMode,
                                     stitchOrder: stitchOrder,
                                     aiAvailability: aiAvailability,
-                                    onSelect: { handleRowSelection(item) },
+                                    onSelectItem: { handleRowSelection(item) },
                                     onSelectRedacted: { onSelectRedacted(item) },
                                     onKeepSecret: { onKeepSecret(item) },
+                                    onSaveToVault: {
+                                        if let text = item.content.textValue {
+                                            let suggested = SecretVaultManager.suggestDraft(from: text)
+                                            state.vaultDraft = VaultDraft(name: suggested.name, value: suggested.value)
+                                            state.vaultServerTab = .vault
+                                            state.isShowingVaultServer = true
+                                        }
+                                    },
                                     onApplyTransform: { output in onCopyTransformedText(output) },
                                     onRunAITransform: { preset in
                                         state.activeAITransform = AITransformRequest(item: item, preset: preset)
@@ -712,6 +783,19 @@ struct ClipboardPopoverView: View {
 
             Spacer()
 
+            Button {
+                state.isShowingSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Settings & Retention (⌘,)")
+
+            Text("·")
+                .foregroundStyle(.tertiary)
+
             Button("Clear") {
                 onClearHistory()
             }
@@ -759,9 +843,10 @@ private struct ClipboardRowView: View {
     let stitchOrder: Int?
     let aiAvailability: OnDeviceAIAvailability
 
-    let onSelect: () -> Void
+    let onSelectItem: () -> Void
     let onSelectRedacted: () -> Void
     let onKeepSecret: () -> Void
+    let onSaveToVault: () -> Void
     let onApplyTransform: (String) -> Void
     let onRunAITransform: (AITransformPreset) -> Void
     let onDiffPick: () -> Void
@@ -823,7 +908,7 @@ private struct ClipboardRowView: View {
         )
         .contentShape(Rectangle())
         .onTapGesture {
-            onSelect()
+            onSelectItem()
         }
         .contextMenu {
             rowContextMenuItems
@@ -876,6 +961,11 @@ private struct ClipboardRowView: View {
                         systemImage: "eye.slash",
                         help: "Paste Redacted (⌥↵)",
                         action: onSelectRedacted
+                    )
+                    rowActionButton(
+                        systemImage: "key.fill",
+                        help: "Save to Keychain Vault",
+                        action: onSaveToVault
                     )
                     if secretInfo.expiresAt != nil {
                         rowActionButton(
@@ -981,6 +1071,12 @@ private struct ClipboardRowView: View {
         Divider()
 
         if item.content.textValue != nil {
+            Button {
+                onSaveToVault()
+            } label: {
+                Label("Save to Keychain Vault…", systemImage: "key.fill")
+            }
+
             Button {
                 onDiffPick()
             } label: {

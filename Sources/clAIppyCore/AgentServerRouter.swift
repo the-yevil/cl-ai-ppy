@@ -1,0 +1,655 @@
+import Foundation
+
+public struct HTTPRequest: Sendable {
+    public let method: String
+    public let rawTarget: String
+    public let path: String
+    public let queryItems: [String: String]
+    public let headers: [String: String]
+    public let body: Data
+
+    public init(
+        method: String,
+        rawTarget: String,
+        headers: [String: String] = [:],
+        body: Data = Data()
+    ) {
+        self.method = method.uppercased()
+        self.rawTarget = rawTarget
+
+        let components = URLComponents(string: "http://127.0.0.1\(rawTarget)")
+        self.path = components?.path ?? rawTarget
+        var parsedQuery: [String: String] = [:]
+        for item in components?.queryItems ?? [] {
+            parsedQuery[item.name] = item.value ?? ""
+        }
+        self.queryItems = parsedQuery
+
+        var lowerHeaders: [String: String] = [:]
+        for (k, v) in headers {
+            lowerHeaders[k.lowercased()] = v
+        }
+        self.headers = lowerHeaders
+        self.body = body
+    }
+
+    public static func parse(from data: Data) -> HTTPRequest? {
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+        guard let headerEndRange = data.range(of: separator) else { return nil }
+
+        let headerData = data[..<headerEndRange.lowerBound]
+        guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
+
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return nil }
+        let parts = requestLine.split(separator: " ", maxSplits: 2).map(String.init)
+        guard parts.count >= 2 else { return nil }
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() where !line.isEmpty {
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[key] = value
+            }
+        }
+
+        let bodyStart = headerEndRange.upperBound
+        let body = bodyStart < data.endIndex ? Data(data[bodyStart...]) : Data()
+        return HTTPRequest(method: parts[0], rawTarget: parts[1], headers: headers, body: body)
+    }
+}
+
+public struct HTTPResponse: Sendable {
+    public let statusCode: Int
+    public let reasonPhrase: String
+    public let contentType: String
+    public let body: Data
+
+    public init(
+        statusCode: Int,
+        reasonPhrase: String,
+        contentType: String = "application/json; charset=utf-8",
+        body: Data = Data()
+    ) {
+        self.statusCode = statusCode
+        self.reasonPhrase = reasonPhrase
+        self.contentType = contentType
+        self.body = body
+    }
+
+    public static func json(_ object: Any, statusCode: Int = 200, reason: String = "OK") -> HTTPResponse {
+        let data = (try? JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys]
+        )) ?? Data("{}".utf8)
+        return HTTPResponse(statusCode: statusCode, reasonPhrase: reason, body: data)
+    }
+
+    public static func error(_ message: String, statusCode: Int, reason: String) -> HTTPResponse {
+        .json(["error": message], statusCode: statusCode, reason: reason)
+    }
+
+    public func serialized() -> Data {
+        var head = "HTTP/1.1 \(statusCode) \(reasonPhrase)\r\n"
+        head += "Content-Type: \(contentType)\r\n"
+        head += "Content-Length: \(body.count)\r\n"
+        head += "Cache-Control: no-store\r\n"
+        head += "Connection: close\r\n\r\n"
+        var data = Data(head.utf8)
+        data.append(body)
+        return data
+    }
+}
+
+@MainActor
+public final class AgentServerRouter {
+    public static let serverVersion = "1.2.0"
+
+    private let clipboardManager: ClipboardManager
+    private let secretVault: SecretVaultManager
+    private let tokenProvider: @MainActor () -> String
+
+    public init(
+        clipboardManager: ClipboardManager,
+        secretVault: SecretVaultManager,
+        tokenProvider: @escaping @MainActor () -> String
+    ) {
+        self.clipboardManager = clipboardManager
+        self.secretVault = secretVault
+        self.tokenProvider = tokenProvider
+    }
+
+    public func handle(_ request: HTTPRequest) -> HTTPResponse {
+        // 1. Guard against DNS rebinding from browser pages.
+        if let hostHeader = request.headers["host"], !isLoopbackHost(hostHeader) {
+            return .error("Forbidden host header.", statusCode: 403, reason: "Forbidden")
+        }
+
+        // 2. Authenticate Bearer token in constant time.
+        guard isAuthorized(request) else {
+            return .error("Missing or invalid Bearer token.", statusCode: 401, reason: "Unauthorized")
+        }
+
+        // 3. Dispatch MCP JSON-RPC 2.0 endpoint.
+        if request.path == "/mcp" {
+            guard request.method == "POST" else {
+                return .error("Use POST for /mcp JSON-RPC requests.", statusCode: 405, reason: "Method Not Allowed")
+            }
+            return handleMCP(request.body)
+        }
+
+        // 4. Dispatch REST v1 endpoints.
+        if request.method == "GET" && request.path == "/v1/health" {
+            return handleHealth()
+        }
+
+        if request.method == "GET" && request.path == "/v1/history" {
+            return handleSearchHistory(queryItems: request.queryItems)
+        }
+
+        if request.method == "GET" && request.path.hasPrefix("/v1/history/") {
+            let idString = String(request.path.dropFirst("/v1/history/".count))
+            let raw = isTruthy(request.queryItems["raw"])
+            return handleGetHistoryItem(idString: idString, includeRawSecret: raw)
+        }
+
+        if request.method == "POST" && request.path == "/v1/clipboard" {
+            return handleCopyToClipboard(body: request.body)
+        }
+
+        if request.method == "GET" && request.path == "/v1/secrets" {
+            return handleListSecrets()
+        }
+
+        if request.method == "POST" && request.path == "/v1/secrets" {
+            return handleCreateOrUpdateSecret(nameFromPath: nil, body: request.body)
+        }
+
+        if request.path.hasPrefix("/v1/secrets/") {
+            let encodedName = String(request.path.dropFirst("/v1/secrets/".count))
+            let name = encodedName.removingPercentEncoding ?? encodedName
+            switch request.method {
+            case "GET":
+                return handleGetSecret(name: name)
+            case "PUT":
+                return handleCreateOrUpdateSecret(nameFromPath: name, body: request.body)
+            case "DELETE":
+                return handleDeleteSecret(name: name)
+            default:
+                return .error("Method not allowed.", statusCode: 405, reason: "Method Not Allowed")
+            }
+        }
+
+        return .error("Route not found: \(request.method) \(request.path)", statusCode: 404, reason: "Not Found")
+    }
+
+    // MARK: - Auth & Host Guards
+
+    private func isLoopbackHost(_ rawHost: String) -> Bool {
+        let lower = rawHost.trimmingCharacters(in: .whitespaces).lowercased()
+        if lower == "127.0.0.1" || lower == "localhost" || lower == "[::1]" {
+            return true
+        }
+        if lower.hasPrefix("127.0.0.1:") || lower.hasPrefix("localhost:") || lower.hasPrefix("[::1]:") {
+            return true
+        }
+        return false
+    }
+
+    private func isAuthorized(_ request: HTTPRequest) -> Bool {
+        guard let header = request.headers["authorization"] else { return false }
+        let prefix = "Bearer "
+        guard header.count > prefix.count,
+              header.prefix(prefix.count).caseInsensitiveCompare(prefix) == .orderedSame else {
+            return false
+        }
+        let provided = String(header.dropFirst(prefix.count))
+        let expected = tokenProvider()
+        return Self.constantTimeEquals(provided, expected)
+    }
+
+    public static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard !a.isEmpty, a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
+    }
+
+    private func isTruthy(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return ["1", "true", "yes"].contains(value.lowercased())
+    }
+
+    // MARK: - REST Handlers
+
+    private func handleHealth() -> HTTPResponse {
+        .json([
+            "status": "ok",
+            "app": "cl(AI)ppy",
+            "version": Self.serverVersion,
+            "historyCount": clipboardManager.history.count,
+            "secretCount": secretVault.secrets.count,
+            "queueCount": clipboardManager.queue.count
+        ])
+    }
+
+    private func handleSearchHistory(queryItems: [String: String]) -> HTTPResponse {
+        let query = queryItems["q"] ?? ""
+        let appFilter = queryItems["app"]
+        let limit = min(max(Int(queryItems["limit"] ?? "20") ?? 20, 1), 100)
+        let includeSecrets = isTruthy(queryItems["include_secrets"])
+
+        let matches = clipboardManager
+            .filteredHistory(matching: query, appFilter: appFilter)
+            .prefix(limit)
+            .map { serializeItem($0, includeRawSecret: includeSecrets) }
+
+        return .json([
+            "count": matches.count,
+            "items": matches
+        ])
+    }
+
+    private func handleGetHistoryItem(idString: String, includeRawSecret: Bool) -> HTTPResponse {
+        guard let uuid = UUID(uuidString: idString),
+              let item = clipboardManager.history.first(where: { $0.id == uuid }) else {
+            return .error("Clipboard item not found.", statusCode: 404, reason: "Not Found")
+        }
+        return .json(serializeItem(item, includeRawSecret: includeRawSecret))
+    }
+
+    private func handleCopyToClipboard(body: Data) -> HTTPResponse {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let text = json["text"] as? String,
+              !text.isEmpty else {
+            return .error("Request body must be JSON with non-empty 'text' string.", statusCode: 400, reason: "Bad Request")
+        }
+        clipboardManager.copyRawText(text)
+        return .json(["status": "copied", "length": text.count], statusCode: 200, reason: "OK")
+    }
+
+    private func handleListSecrets() -> HTTPResponse {
+        let iso = ISO8601DateFormatter()
+        let items: [[String: Any]] = secretVault.secrets.map { summary in
+            var dict: [String: Any] = [
+                "name": summary.name,
+                "maskedPreview": summary.maskedPreview,
+                "updatedAt": iso.string(from: summary.updatedAt)
+            ]
+            if let note = summary.note {
+                dict["note"] = note
+            }
+            return dict
+        }
+        return .json(["count": items.count, "secrets": items])
+    }
+
+    private func handleGetSecret(name: String) -> HTTPResponse {
+        do {
+            guard let entry = try secretVault.get(name: name) else {
+                return .error("Secret '\(name)' not found.", statusCode: 404, reason: "Not Found")
+            }
+            let iso = ISO8601DateFormatter()
+            var dict: [String: Any] = [
+                "name": entry.name,
+                "value": entry.value,
+                "updatedAt": iso.string(from: entry.updatedAt)
+            ]
+            if let note = entry.note {
+                dict["note"] = note
+            }
+            return .json(dict)
+        } catch {
+            return .error(error.localizedDescription, statusCode: 500, reason: "Internal Server Error")
+        }
+    }
+
+    private func handleCreateOrUpdateSecret(nameFromPath: String?, body: Data) -> HTTPResponse {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let value = json["value"] as? String else {
+            return .error("Request body must be JSON with 'value' string.", statusCode: 400, reason: "Bad Request")
+        }
+        let name = nameFromPath ?? (json["name"] as? String ?? "")
+        let note = json["note"] as? String
+
+        do {
+            let summary = try secretVault.set(name: name, value: value, note: note)
+            let iso = ISO8601DateFormatter()
+            var dict: [String: Any] = [
+                "status": "saved",
+                "name": summary.name,
+                "maskedPreview": summary.maskedPreview,
+                "updatedAt": iso.string(from: summary.updatedAt)
+            ]
+            if let note = summary.note {
+                dict["note"] = note
+            }
+            return .json(dict, statusCode: 200, reason: "OK")
+        } catch let err as SecretVaultError {
+            return .error(err.localizedDescription, statusCode: 400, reason: "Bad Request")
+        } catch {
+            return .error(error.localizedDescription, statusCode: 500, reason: "Internal Server Error")
+        }
+    }
+
+    private func handleDeleteSecret(name: String) -> HTTPResponse {
+        do {
+            try secretVault.delete(name: name)
+            return .json(["status": "deleted", "name": name])
+        } catch {
+            return .error(error.localizedDescription, statusCode: 500, reason: "Internal Server Error")
+        }
+    }
+
+    private func serializeItem(_ item: ClipboardItem, includeRawSecret: Bool) -> [String: Any] {
+        let iso = ISO8601DateFormatter()
+        var dict: [String: Any] = [
+            "id": item.id.uuidString,
+            "preview": item.safePreviewTitle,
+            "copiedAt": iso.string(from: item.copiedAt),
+            "isSecret": item.isSecret
+        ]
+
+        if let app = item.sourceAppName {
+            dict["sourceApp"] = app
+        }
+        if let secretInfo = item.secretInfo {
+            dict["secretKind"] = secretInfo.kindLabel
+        }
+
+        switch item.content {
+        case .text(let string):
+            dict["type"] = "text"
+            if let secretInfo = item.secretInfo, !includeRawSecret {
+                dict["text"] = secretInfo.redactedText
+                dict["redacted"] = true
+            } else {
+                dict["text"] = string
+                dict["redacted"] = false
+            }
+        case .image(let payload):
+            dict["type"] = "image"
+            dict["width"] = payload.pixelWidth
+            dict["height"] = payload.pixelHeight
+            dict["byteSize"] = payload.pngData.count
+        case .files(let urls):
+            dict["type"] = "files"
+            dict["files"] = urls.map(\.path)
+        }
+
+        return dict
+    }
+
+    // MARK: - MCP JSON-RPC 2.0 Handler
+
+    private func handleMCP(_ body: Data) -> HTTPResponse {
+        guard let rpc = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let method = rpc["method"] as? String else {
+            return .json([
+                "jsonrpc": "2.0",
+                "id": NSNull(),
+                "error": ["code": -32600, "message": "Invalid JSON-RPC 2.0 request."]
+            ], statusCode: 400, reason: "Bad Request")
+        }
+
+        let id = rpc["id"]
+        let params = rpc["params"] as? [String: Any] ?? [:]
+
+        // Notifications (no id) such as notifications/initialized
+        if method.hasPrefix("notifications/") || id == nil {
+            return HTTPResponse(statusCode: 202, reasonPhrase: "Accepted", body: Data())
+        }
+
+        let responseID: Any = id ?? NSNull()
+
+        switch method {
+        case "initialize":
+            let result: [String: Any] = [
+                "protocolVersion": "2025-03-26",
+                "capabilities": [
+                    "tools": [:]
+                ],
+                "serverInfo": [
+                    "name": "clAIppy",
+                    "version": Self.serverVersion
+                ]
+            ]
+            return .json(["jsonrpc": "2.0", "id": responseID, "result": result])
+
+        case "ping":
+            return .json(["jsonrpc": "2.0", "id": responseID, "result": [:]])
+
+        case "tools/list":
+            return .json([
+                "jsonrpc": "2.0",
+                "id": responseID,
+                "result": ["tools": Self.mcpToolDefinitions]
+            ])
+
+        case "tools/call":
+            guard let toolName = params["name"] as? String else {
+                return .json([
+                    "jsonrpc": "2.0",
+                    "id": responseID,
+                    "error": ["code": -32602, "message": "Missing tool 'name'."]
+                ])
+            }
+            let args = params["arguments"] as? [String: Any] ?? [:]
+            let toolResult = executeMCPTool(name: toolName, arguments: args)
+            return .json([
+                "jsonrpc": "2.0",
+                "id": responseID,
+                "result": toolResult
+            ])
+
+        default:
+            return .json([
+                "jsonrpc": "2.0",
+                "id": responseID,
+                "error": ["code": -32601, "message": "Method not found: \(method)"]
+            ])
+        }
+    }
+
+    private func executeMCPTool(name: String, arguments: [String: Any]) -> [String: Any] {
+        func textResult(_ payload: Any, isError: Bool = false) -> [String: Any] {
+            let text: String
+            if let str = payload as? String {
+                text = str
+            } else if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+                      let jsonString = String(data: data, encoding: .utf8) {
+                text = jsonString
+            } else {
+                text = "{}"
+            }
+            return [
+                "content": [["type": "text", "text": text]],
+                "isError": isError
+            ]
+        }
+
+        switch name {
+        case "search_clipboard":
+            let query = arguments["query"] as? String ?? ""
+            let app = arguments["app"] as? String
+            let limit = min(max((arguments["limit"] as? Int) ?? 20, 1), 100)
+            let includeSecrets = (arguments["include_secrets"] as? Bool) ?? false
+
+            let items = clipboardManager
+                .filteredHistory(matching: query, appFilter: app)
+                .prefix(limit)
+                .map { serializeItem($0, includeRawSecret: includeSecrets) }
+
+            return textResult(["count": items.count, "items": items])
+
+        case "get_clipboard_item":
+            guard let idString = arguments["id"] as? String,
+                  let uuid = UUID(uuidString: idString),
+                  let item = clipboardManager.history.first(where: { $0.id == uuid }) else {
+                return textResult("Clipboard item not found.", isError: true)
+            }
+            let raw = (arguments["raw"] as? Bool) ?? false
+            return textResult(serializeItem(item, includeRawSecret: raw))
+
+        case "copy_to_clipboard":
+            guard let text = arguments["text"] as? String, !text.isEmpty else {
+                return textResult("Missing non-empty 'text' argument.", isError: true)
+            }
+            clipboardManager.copyRawText(text)
+            return textResult(["status": "copied", "length": text.count])
+
+        case "list_secrets":
+            let iso = ISO8601DateFormatter()
+            let list: [[String: Any]] = secretVault.secrets.map { s in
+                var d: [String: Any] = [
+                    "name": s.name,
+                    "maskedPreview": s.maskedPreview,
+                    "updatedAt": iso.string(from: s.updatedAt)
+                ]
+                if let note = s.note { d["note"] = note }
+                return d
+            }
+            return textResult(["count": list.count, "secrets": list])
+
+        case "get_secret":
+            guard let secretName = arguments["name"] as? String, !secretName.isEmpty else {
+                return textResult("Missing 'name' argument.", isError: true)
+            }
+            do {
+                guard let entry = try secretVault.get(name: secretName) else {
+                    return textResult("Secret '\(secretName)' not found.", isError: true)
+                }
+                let iso = ISO8601DateFormatter()
+                var dict: [String: Any] = [
+                    "name": entry.name,
+                    "value": entry.value,
+                    "updatedAt": iso.string(from: entry.updatedAt)
+                ]
+                if let note = entry.note { dict["note"] = note }
+                return textResult(dict)
+            } catch {
+                return textResult(error.localizedDescription, isError: true)
+            }
+
+        case "set_secret":
+            guard let secretName = arguments["name"] as? String,
+                  let value = arguments["value"] as? String else {
+                return textResult("Missing 'name' or 'value' argument.", isError: true)
+            }
+            let note = arguments["note"] as? String
+            do {
+                let summary = try secretVault.set(name: secretName, value: value, note: note)
+                return textResult([
+                    "status": "saved",
+                    "name": summary.name,
+                    "maskedPreview": summary.maskedPreview
+                ])
+            } catch {
+                return textResult(error.localizedDescription, isError: true)
+            }
+
+        case "delete_secret":
+            guard let secretName = arguments["name"] as? String, !secretName.isEmpty else {
+                return textResult("Missing 'name' argument.", isError: true)
+            }
+            do {
+                try secretVault.delete(name: secretName)
+                return textResult(["status": "deleted", "name": secretName])
+            } catch {
+                return textResult(error.localizedDescription, isError: true)
+            }
+
+        default:
+            return textResult("Unknown tool: \(name)", isError: true)
+        }
+    }
+
+    private static var mcpToolDefinitions: [[String: Any]] {
+        [
+            [
+                "name": "search_clipboard",
+                "description": "Search recent macOS clipboard history in cl(AI)ppy by keyword and/or source application. Detected secrets are redacted by default unless include_secrets is true.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "query": ["type": "string", "description": "Optional case-insensitive search query."],
+                        "app": ["type": "string", "description": "Optional source application name filter (e.g., Terminal, Safari)."],
+                        "limit": ["type": "integer", "description": "Maximum number of items to return (1-100, default 20)."],
+                        "include_secrets": ["type": "boolean", "description": "If true, return unredacted text for detected clipboard secrets (default false)."]
+                    ]
+                ]
+            ],
+            [
+                "name": "get_clipboard_item",
+                "description": "Retrieve a specific clipboard history item by its UUID.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "id": ["type": "string", "description": "UUID of the clipboard item."],
+                        "raw": ["type": "boolean", "description": "If true, return unredacted text for a detected secret item."]
+                    ],
+                    "required": ["id"]
+                ]
+            ],
+            [
+                "name": "copy_to_clipboard",
+                "description": "Write text to the macOS system clipboard via cl(AI)ppy.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "text": ["type": "string", "description": "Text to copy onto the clipboard."]
+                    ],
+                    "required": ["text"]
+                ]
+            ],
+            [
+                "name": "list_secrets",
+                "description": "List all named secrets stored in the cl(AI)ppy macOS Keychain Vault (returns names, notes, and masked previews only).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [:]
+                ]
+            ],
+            [
+                "name": "get_secret",
+                "description": "Retrieve a named secret's value from the cl(AI)ppy macOS Keychain Vault.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "name": ["type": "string", "description": "Exact name of the secret (e.g., OPENAI_API_KEY)."]
+                    ],
+                    "required": ["name"]
+                ]
+            ],
+            [
+                "name": "set_secret",
+                "description": "Store or update a named secret in the cl(AI)ppy macOS Keychain Vault.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "name": ["type": "string", "description": "Name of the secret (e.g., OPENAI_API_KEY)."],
+                        "value": ["type": "string", "description": "Secret value to encrypt and store in Keychain."],
+                        "note": ["type": "string", "description": "Optional human-readable note."]
+                    ],
+                    "required": ["name", "value"]
+                ]
+            ],
+            [
+                "name": "delete_secret",
+                "description": "Delete a named secret from the cl(AI)ppy macOS Keychain Vault.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "name": ["type": "string", "description": "Name of the secret to remove."]
+                    ],
+                    "required": ["name"]
+                ]
+            ]
+        ]
+    }
+}
