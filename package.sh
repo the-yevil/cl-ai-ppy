@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Command Line Tools' macOS 27 SDK needs the SwiftUIMacros plugin (Xcode-only) for @State.
+# Pin to the 26.5 SDK when available; override by exporting SDKROOT.
+if [ -z "${SDKROOT:-}" ] && PINNED_SDK="$(xcrun --sdk macosx26.5 --show-sdk-path 2>/dev/null)"; then
+    export SDKROOT="${PINNED_SDK}"
+fi
+
 APP_NAME="${APP_NAME:-clAIppy}"
 DISPLAY_NAME="${DISPLAY_NAME:-cl(AI)ppy}"
 BUNDLE_ID="${BUNDLE_ID:-com.yevvinogradov.claippy}"
