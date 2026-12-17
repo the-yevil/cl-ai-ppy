@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Prefer full Xcode toolchain when installed (CommandLineTools can lack SwiftUI macro plugins like SwiftUIMacros).
+# Prefer full Xcode toolchain when installed (CommandLineTools lacks SwiftUIMacros for @State in macOS 27+ SDKs).
+# When using standalone CommandLineTools without Xcode, pin to the macOS 26.5 SDK if available (override via SDKROOT).
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     CURRENT_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
     if [ "${CURRENT_DEV_DIR}" = "/Library/Developer/CommandLineTools" ]; then
         echo "Using Xcode toolchain (/Applications/Xcode.app/Contents/Developer) for SwiftUI macro plugins..."
         export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
     fi
+elif [ -z "${SDKROOT:-}" ] && PINNED_SDK="$(xcrun --sdk macosx26.5 --show-sdk-path 2>/dev/null)"; then
+    export SDKROOT="${PINNED_SDK}"
 fi
 
 APP_NAME="${APP_NAME:-clAIppy}"
