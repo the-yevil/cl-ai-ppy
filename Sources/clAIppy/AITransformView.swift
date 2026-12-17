@@ -58,9 +58,9 @@ struct AITransformView: View {
             Spacer()
 
             HStack(spacing: 4) {
-                Image(systemName: "apple.intelligence")
+                Image(systemName: "sparkles")
                     .font(.system(size: 11))
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(Color.purple)
                 Text("On-Device AI")
                     .font(.system(size: 11.5, weight: .semibold))
             }
@@ -94,7 +94,7 @@ struct AITransformView: View {
                             Text(preset.rawValue)
                                 .font(.system(size: 10.5, weight: .medium))
                         }
-                        .foregroundStyle(isActive ? .white : .primary)
+                        .foregroundStyle(isActive ? Color.white : Color.primary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(

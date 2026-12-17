@@ -294,7 +294,7 @@ struct SettingsView: View {
                         Spacer()
                         Text(agentServerManager.isRunning ? "Running" : "Off")
                             .font(.system(size: 11))
-                            .foregroundStyle(agentServerManager.isRunning ? .green : .secondary)
+                            .foregroundStyle(agentServerManager.isRunning ? Color.green : Color.secondary)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)

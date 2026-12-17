@@ -146,12 +146,12 @@ struct ClipboardPopoverView: View {
             state.selectedIndex = 0
         }
         .onChange(of: state.focusTrigger) { _ in
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 isSearchFocused = true
             }
         }
         .onAppear {
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 isSearchFocused = true
             }
         }
@@ -218,7 +218,7 @@ struct ClipboardPopoverView: View {
                             )
                     }
                 }
-                .foregroundStyle(clipboardManager.isQueueModeEnabled ? .white : .primary)
+                .foregroundStyle(clipboardManager.isQueueModeEnabled ? Color.white : Color.primary)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
                 .background(
@@ -241,7 +241,7 @@ struct ClipboardPopoverView: View {
                     Text("Stitch")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundStyle(state.isStitchMode ? .white : .primary)
+                .foregroundStyle(state.isStitchMode ? Color.white : Color.primary)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
                 .background(
@@ -260,7 +260,7 @@ struct ClipboardPopoverView: View {
                     Text("Diff")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundStyle(canQuickDiff ? .primary : .tertiary)
+                .foregroundStyle(canQuickDiff ? Color.primary : Color.secondary.opacity(0.45))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
                 .background(Color.primary.opacity(0.06), in: Capsule())
@@ -280,7 +280,7 @@ struct ClipboardPopoverView: View {
                     Text("60s")
                         .font(.system(size: 10.5, weight: .medium))
                 }
-                .foregroundStyle(clipboardManager.autoExpireSecrets ? Color.orange : .secondary)
+                .foregroundStyle(clipboardManager.autoExpireSecrets ? Color.orange : Color.secondary)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
                 .background(
@@ -328,7 +328,7 @@ struct ClipboardPopoverView: View {
                             .font(.system(size: 9.5, weight: .bold, design: .rounded))
                     }
                 }
-                .foregroundStyle(clipboardManager.ignoredApps.isEmpty ? .secondary : .primary)
+                .foregroundStyle(clipboardManager.ignoredApps.isEmpty ? Color.secondary : Color.primary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .background(Color.primary.opacity(0.05), in: Capsule())
@@ -366,7 +366,7 @@ struct ClipboardPopoverView: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? .white : .secondary)
+                .foregroundStyle(isSelected ? Color.white : Color.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(
@@ -423,7 +423,7 @@ struct ClipboardPopoverView: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 10, weight: active ? .semibold : .regular))
-                    .foregroundStyle(active ? .white : .secondary)
+                    .foregroundStyle(active ? Color.white : Color.secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(
@@ -566,52 +566,7 @@ struct ClipboardPopoverView: View {
                     ScrollView {
                         LazyVStack(spacing: 2) {
                             ForEach(Array(filteredItems.enumerated()), id: \.element.id) { index, item in
-                                let stitchOrder = state.stitchedItemIDs.firstIndex(of: item.id).map { $0 + 1 }
-                                ClipboardRowView(
-                                    item: item,
-                                    shortcutNumber: index < 9 ? index + 1 : nil,
-                                    isSelected: index == state.selectedIndex,
-                                    isHovered: hoveredItemID == item.id,
-                                    isDiffAnchor: state.diffAnchorItem?.id == item.id,
-                                    isPickingDiffTarget: state.diffAnchorItem != nil,
-                                    isStitchMode: state.isStitchMode,
-                                    stitchOrder: stitchOrder,
-                                    aiAvailability: aiAvailability,
-                                    onSelectItem: { handleRowSelection(item) },
-                                    onSelectRedacted: { onSelectRedacted(item) },
-                                    onKeepSecret: { onKeepSecret(item) },
-                                    onSaveToVault: {
-                                        if let text = item.content.textValue {
-                                            let suggested = SecretVaultManager.suggestDraft(from: text)
-                                            state.vaultDraft = VaultDraft(name: suggested.name, value: suggested.value)
-                                            state.vaultServerTab = .vault
-                                            state.isShowingVaultServer = true
-                                        }
-                                    },
-                                    onApplyTransform: { output in onCopyTransformedText(output) },
-                                    onRunAITransform: { preset in
-                                        state.activeAITransform = AITransformRequest(item: item, preset: preset)
-                                    },
-                                    onDiffPick: { handleDiffPick(item) },
-                                    onEnqueue: { clipboardManager.enqueue(item) },
-                                    onIgnoreSourceApp: {
-                                        if let bundleID = item.sourceAppBundleID,
-                                           let appName = item.sourceAppName {
-                                            clipboardManager.ignoreApp(bundleID: bundleID, displayName: appName)
-                                            if state.selectedAppFilter == appName {
-                                                state.selectedAppFilter = nil
-                                            }
-                                        }
-                                    },
-                                    onDelete: { onDeleteItem(item) }
-                                )
-                                .id(item.id)
-                                .onHover { hovering in
-                                    hoveredItemID = hovering ? item.id : nil
-                                    if hovering {
-                                        state.selectedIndex = index
-                                    }
-                                }
+                                rowView(at: index, item: item)
                             }
                         }
                         .padding(6)
@@ -626,6 +581,57 @@ struct ClipboardPopoverView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func rowView(at index: Int, item: ClipboardItem) -> some View {
+        let stitchOrder = state.stitchedItemIDs.firstIndex(of: item.id).map { $0 + 1 }
+        return ClipboardRowView(
+            item: item,
+            shortcutNumber: index < 9 ? index + 1 : nil,
+            isSelected: index == state.selectedIndex,
+            isHovered: hoveredItemID == item.id,
+            isDiffAnchor: state.diffAnchorItem?.id == item.id,
+            isPickingDiffTarget: state.diffAnchorItem != nil,
+            isStitchMode: state.isStitchMode,
+            stitchOrder: stitchOrder,
+            aiAvailability: aiAvailability,
+            onSelectItem: { handleRowSelection(item) },
+            onSelectRedacted: { onSelectRedacted(item) },
+            onKeepSecret: { onKeepSecret(item) },
+            onSaveToVault: { openVaultDraft(for: item) },
+            onApplyTransform: { output in onCopyTransformedText(output) },
+            onRunAITransform: { preset in
+                state.activeAITransform = AITransformRequest(item: item, preset: preset)
+            },
+            onDiffPick: { handleDiffPick(item) },
+            onEnqueue: { clipboardManager.enqueue(item) },
+            onIgnoreSourceApp: { ignoreSourceApp(for: item) },
+            onDelete: { onDeleteItem(item) }
+        )
+        .id(item.id)
+        .onHover { hovering in
+            hoveredItemID = hovering ? item.id : nil
+            if hovering {
+                state.selectedIndex = index
+            }
+        }
+    }
+
+    private func openVaultDraft(for item: ClipboardItem) {
+        guard let text = item.content.textValue else { return }
+        let suggested = SecretVaultManager.suggestDraft(from: text)
+        state.vaultDraft = VaultDraft(name: suggested.name, value: suggested.value)
+        state.vaultServerTab = .vault
+        state.isShowingVaultServer = true
+    }
+
+    private func ignoreSourceApp(for item: ClipboardItem) {
+        guard let bundleID = item.sourceAppBundleID,
+              let appName = item.sourceAppName else { return }
+        clipboardManager.ignoreApp(bundleID: bundleID, displayName: appName)
+        if state.selectedAppFilter == appName {
+            state.selectedAppFilter = nil
+        }
     }
 
     private func handleRowSelection(_ item: ClipboardItem) {
@@ -801,7 +807,7 @@ struct ClipboardPopoverView: View {
             }
             .buttonStyle(.plain)
             .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(clipboardManager.history.isEmpty ? .tertiary : .secondary)
+            .foregroundStyle(clipboardManager.history.isEmpty ? Color.secondary.opacity(0.45) : Color.secondary)
             .disabled(clipboardManager.history.isEmpty)
             .help("Clear history (⌘K)")
 
@@ -861,7 +867,7 @@ private struct ClipboardRowView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.safePreviewTitle)
                     .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(isSelected ? .white : .primary)
+                    .foregroundStyle(isSelected ? Color.white : Color.primary)
                     .lineLimit(2)
                     .truncationMode(.tail)
 
@@ -871,7 +877,7 @@ private struct ClipboardRowView: View {
                     } else if let pipeBadge = item.pipeAnalysis?.badgeLabel {
                         Text(pipeBadge)
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(isSelected ? .white : Color.accentColor)
+                            .foregroundStyle(isSelected ? Color.white : Color.accentColor)
                     } else {
                         Text(item.content.detailSummary)
                     }
@@ -951,7 +957,7 @@ private struct ClipboardRowView: View {
                 if let stitchOrder {
                     Text("\(stitchOrder)")
                         .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundStyle(isSelected ? Color.accentColor : .white)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.white)
                 }
             }
         } else if isHovered {
@@ -1003,7 +1009,7 @@ private struct ClipboardRowView: View {
         } else if isDiffAnchor {
             Text("A")
                 .font(.system(size: 10, weight: .bold, design: .rounded))
-                .foregroundStyle(isSelected ? .white : Color.accentColor)
+                .foregroundStyle(isSelected ? Color.white : Color.accentColor)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(
@@ -1226,7 +1232,7 @@ private struct SecretBadgeView: View {
 
             Text("\(secretInfo.kindLabel)\(suffix)")
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(isSelected ? .white : .orange)
+                .foregroundStyle(isSelected ? Color.white : Color.orange)
         }
     }
 }

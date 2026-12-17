@@ -78,7 +78,15 @@ public struct HTTPResponse: Sendable {
         self.body = body
     }
 
-    public static func json(_ object: Any, statusCode: Int = 200, reason: String = "OK") -> HTTPResponse {
+    public static func json(_ object: [String: Any], statusCode: Int = 200, reason: String = "OK") -> HTTPResponse {
+        let data = (try? JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys]
+        )) ?? Data("{}".utf8)
+        return HTTPResponse(statusCode: statusCode, reasonPhrase: reason, body: data)
+    }
+
+    public static func jsonAny(_ object: Any, statusCode: Int = 200, reason: String = "OK") -> HTTPResponse {
         let data = (try? JSONSerialization.data(
             withJSONObject: object,
             options: [.sortedKeys]
@@ -457,20 +465,22 @@ public final class AgentServerRouter {
     }
 
     private func executeMCPTool(name: String, arguments: [String: Any]) -> [String: Any] {
-        func textResult(_ payload: Any, isError: Bool = false) -> [String: Any] {
+        func textResult(_ text: String, isError: Bool = false) -> [String: Any] {
+            [
+                "content": [["type": "text", "text": text]],
+                "isError": isError
+            ]
+        }
+
+        func jsonResult(_ payload: [String: Any], isError: Bool = false) -> [String: Any] {
             let text: String
-            if let str = payload as? String {
-                text = str
-            } else if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
-                      let jsonString = String(data: data, encoding: .utf8) {
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+               let jsonString = String(data: data, encoding: .utf8) {
                 text = jsonString
             } else {
                 text = "{}"
             }
-            return [
-                "content": [["type": "text", "text": text]],
-                "isError": isError
-            ]
+            return textResult(text, isError: isError)
         }
 
         switch name {
@@ -485,7 +495,7 @@ public final class AgentServerRouter {
                 .prefix(limit)
                 .map { serializeItem($0, includeRawSecret: includeSecrets) }
 
-            return textResult(["count": items.count, "items": items])
+            return jsonResult(["count": items.count, "items": items])
 
         case "get_clipboard_item":
             guard let idString = arguments["id"] as? String,
@@ -494,14 +504,14 @@ public final class AgentServerRouter {
                 return textResult("Clipboard item not found.", isError: true)
             }
             let raw = (arguments["raw"] as? Bool) ?? false
-            return textResult(serializeItem(item, includeRawSecret: raw))
+            return jsonResult(serializeItem(item, includeRawSecret: raw))
 
         case "copy_to_clipboard":
             guard let text = arguments["text"] as? String, !text.isEmpty else {
                 return textResult("Missing non-empty 'text' argument.", isError: true)
             }
             clipboardManager.copyRawText(text)
-            return textResult(["status": "copied", "length": text.count])
+            return jsonResult(["status": "copied", "length": text.count])
 
         case "list_secrets":
             let iso = ISO8601DateFormatter()
@@ -514,7 +524,7 @@ public final class AgentServerRouter {
                 if let note = s.note { d["note"] = note }
                 return d
             }
-            return textResult(["count": list.count, "secrets": list])
+            return jsonResult(["count": list.count, "secrets": list])
 
         case "get_secret":
             guard let secretName = arguments["name"] as? String, !secretName.isEmpty else {
@@ -531,7 +541,7 @@ public final class AgentServerRouter {
                     "updatedAt": iso.string(from: entry.updatedAt)
                 ]
                 if let note = entry.note { dict["note"] = note }
-                return textResult(dict)
+                return jsonResult(dict)
             } catch {
                 return textResult(error.localizedDescription, isError: true)
             }
@@ -544,7 +554,7 @@ public final class AgentServerRouter {
             let note = arguments["note"] as? String
             do {
                 let summary = try secretVault.set(name: secretName, value: value, note: note)
-                return textResult([
+                return jsonResult([
                     "status": "saved",
                     "name": summary.name,
                     "maskedPreview": summary.maskedPreview
@@ -559,7 +569,7 @@ public final class AgentServerRouter {
             }
             do {
                 try secretVault.delete(name: secretName)
-                return textResult(["status": "deleted", "name": secretName])
+                return jsonResult(["status": "deleted", "name": secretName])
             } catch {
                 return textResult(error.localizedDescription, isError: true)
             }
@@ -569,87 +579,85 @@ public final class AgentServerRouter {
         }
     }
 
+    private static func makeToolDefinition(
+        name: String,
+        description: String,
+        properties: [String: [String: String]] = [:],
+        required: [String] = []
+    ) -> [String: Any] {
+        var schema: [String: Any] = [
+            "type": "object",
+            "properties": properties
+        ]
+        if !required.isEmpty {
+            schema["required"] = required
+        }
+        return [
+            "name": name,
+            "description": description,
+            "inputSchema": schema
+        ]
+    }
+
     private static var mcpToolDefinitions: [[String: Any]] {
         [
-            [
-                "name": "search_clipboard",
-                "description": "Search recent macOS clipboard history in cl(AI)ppy by keyword and/or source application. Detected secrets are redacted by default unless include_secrets is true.",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [
-                        "query": ["type": "string", "description": "Optional case-insensitive search query."],
-                        "app": ["type": "string", "description": "Optional source application name filter (e.g., Terminal, Safari)."],
-                        "limit": ["type": "integer", "description": "Maximum number of items to return (1-100, default 20)."],
-                        "include_secrets": ["type": "boolean", "description": "If true, return unredacted text for detected clipboard secrets (default false)."]
-                    ]
+            makeToolDefinition(
+                name: "search_clipboard",
+                description: "Search recent macOS clipboard history in cl(AI)ppy by keyword and/or source application. Detected secrets are redacted by default unless include_secrets is true.",
+                properties: [
+                    "query": ["type": "string", "description": "Optional case-insensitive search query."],
+                    "app": ["type": "string", "description": "Optional source application name filter (e.g., Terminal, Safari)."],
+                    "limit": ["type": "integer", "description": "Maximum number of items to return (1-100, default 20)."],
+                    "include_secrets": ["type": "boolean", "description": "If true, return unredacted text for detected clipboard secrets (default false)."]
                 ]
-            ],
-            [
-                "name": "get_clipboard_item",
-                "description": "Retrieve a specific clipboard history item by its UUID.",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [
-                        "id": ["type": "string", "description": "UUID of the clipboard item."],
-                        "raw": ["type": "boolean", "description": "If true, return unredacted text for a detected secret item."]
-                    ],
-                    "required": ["id"]
-                ]
-            ],
-            [
-                "name": "copy_to_clipboard",
-                "description": "Write text to the macOS system clipboard via cl(AI)ppy.",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [
-                        "text": ["type": "string", "description": "Text to copy onto the clipboard."]
-                    ],
-                    "required": ["text"]
-                ]
-            ],
-            [
-                "name": "list_secrets",
-                "description": "List all named secrets stored in the cl(AI)ppy macOS Keychain Vault (returns names, notes, and masked previews only).",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [:]
-                ]
-            ],
-            [
-                "name": "get_secret",
-                "description": "Retrieve a named secret's value from the cl(AI)ppy macOS Keychain Vault.",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [
-                        "name": ["type": "string", "description": "Exact name of the secret (e.g., OPENAI_API_KEY)."]
-                    ],
-                    "required": ["name"]
-                ]
-            ],
-            [
-                "name": "set_secret",
-                "description": "Store or update a named secret in the cl(AI)ppy macOS Keychain Vault.",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [
-                        "name": ["type": "string", "description": "Name of the secret (e.g., OPENAI_API_KEY)."],
-                        "value": ["type": "string", "description": "Secret value to encrypt and store in Keychain."],
-                        "note": ["type": "string", "description": "Optional human-readable note."]
-                    ],
-                    "required": ["name", "value"]
-                ]
-            ],
-            [
-                "name": "delete_secret",
-                "description": "Delete a named secret from the cl(AI)ppy macOS Keychain Vault.",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [
-                        "name": ["type": "string", "description": "Name of the secret to remove."]
-                    ],
-                    "required": ["name"]
-                ]
-            ]
+            ),
+            makeToolDefinition(
+                name: "get_clipboard_item",
+                description: "Retrieve a specific clipboard history item by its UUID.",
+                properties: [
+                    "id": ["type": "string", "description": "UUID of the clipboard item."],
+                    "raw": ["type": "boolean", "description": "If true, return unredacted text for a detected secret item."]
+                ],
+                required: ["id"]
+            ),
+            makeToolDefinition(
+                name: "copy_to_clipboard",
+                description: "Write text to the macOS system clipboard via cl(AI)ppy.",
+                properties: [
+                    "text": ["type": "string", "description": "Text to copy onto the clipboard."]
+                ],
+                required: ["text"]
+            ),
+            makeToolDefinition(
+                name: "list_secrets",
+                description: "List all named secrets stored in the cl(AI)ppy macOS Keychain Vault (returns names, notes, and masked previews only)."
+            ),
+            makeToolDefinition(
+                name: "get_secret",
+                description: "Retrieve a named secret's value from the cl(AI)ppy macOS Keychain Vault.",
+                properties: [
+                    "name": ["type": "string", "description": "Exact name of the secret (e.g., OPENAI_API_KEY)."]
+                ],
+                required: ["name"]
+            ),
+            makeToolDefinition(
+                name: "set_secret",
+                description: "Store or update a named secret in the cl(AI)ppy macOS Keychain Vault.",
+                properties: [
+                    "name": ["type": "string", "description": "Name of the secret (e.g., OPENAI_API_KEY)."],
+                    "value": ["type": "string", "description": "Secret value to encrypt and store in Keychain."],
+                    "note": ["type": "string", "description": "Optional human-readable note."]
+                ],
+                required: ["name", "value"]
+            ),
+            makeToolDefinition(
+                name: "delete_secret",
+                description: "Delete a named secret from the cl(AI)ppy macOS Keychain Vault.",
+                properties: [
+                    "name": ["type": "string", "description": "Name of the secret to remove."]
+                ],
+                required: ["name"]
+            )
         ]
     }
 }

@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Prefer full Xcode toolchain when installed (CommandLineTools can lack SwiftUI macro plugins like SwiftUIMacros).
+if [ -z "${DEVELOPER_DIR:-}" ] && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+    CURRENT_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+    if [ "${CURRENT_DEV_DIR}" = "/Library/Developer/CommandLineTools" ]; then
+        echo "Using Xcode toolchain (/Applications/Xcode.app/Contents/Developer) for SwiftUI macro plugins..."
+        export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+    fi
+fi
+
 APP_NAME="${APP_NAME:-clAIppy}"
 DISPLAY_NAME="${DISPLAY_NAME:-cl(AI)ppy}"
 BUNDLE_ID="${BUNDLE_ID:-com.yevvinogradov.claippy}"

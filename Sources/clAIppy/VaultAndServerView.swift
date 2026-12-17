@@ -425,7 +425,8 @@ struct VaultAndServerView: View {
 
     private func showFeedback(_ text: String) {
         feedbackMessage = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
             if feedbackMessage == text {
                 feedbackMessage = nil
             }

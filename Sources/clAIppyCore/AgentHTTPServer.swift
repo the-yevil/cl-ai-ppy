@@ -1,5 +1,5 @@
 import Foundation
-import Network
+@preconcurrency import Network
 import Security
 
 public struct AgentServerDiscoveryInfo: Codable, Equatable, Sendable {

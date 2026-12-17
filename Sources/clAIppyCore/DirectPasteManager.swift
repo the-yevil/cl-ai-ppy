@@ -52,12 +52,13 @@ public final class DirectPasteManager: ObservableObject {
             targetApp.activate(options: [])
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
             Self.sendCommandV()
         }
     }
 
-    private static func sendCommandV() {
+    nonisolated private static func sendCommandV() {
         guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
         let keyCode = CGKeyCode(kVK_ANSI_V)
 

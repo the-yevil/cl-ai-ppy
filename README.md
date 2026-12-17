@@ -13,6 +13,10 @@
   <a href="docs/ARCHITECTURE.md"><strong>Architecture &amp; Dev Guide</strong></a>
 </p>
 
+<p align="center">
+  <img src="Assets/clAIppy-promo.gif" width="840" alt="cl(AI)ppy promotional demo showing Smart Pipes, Secret Shield, Instant Diff, Copy-Queue, and Local MCP Server" />
+</p>
+
 ---
 
 ## Highlights

@@ -175,12 +175,12 @@ struct ClipboardDiffView: View {
             var part = AttributedString(segment.text)
             switch segment.kind {
             case .unchanged:
-                part.foregroundColor = .primary
+                part.foregroundColor = Color.primary
             case .added:
-                part.foregroundColor = .green
+                part.foregroundColor = Color.green
                 part.backgroundColor = Color.green.opacity(0.18)
             case .removed:
-                part.foregroundColor = .red
+                part.foregroundColor = Color.red
                 part.backgroundColor = Color.red.opacity(0.18)
                 part.strikethroughStyle = .single
             }
@@ -199,17 +199,17 @@ struct ClipboardDiffView: View {
 
     private func markerColor(for kind: DiffSegmentKind) -> Color {
         switch kind {
-        case .unchanged: return .secondary.opacity(0.5)
-        case .added: return .green
-        case .removed: return .red
+        case .unchanged: return Color.secondary.opacity(0.5)
+        case .added: return Color.green
+        case .removed: return Color.red
         }
     }
 
     private func textColor(for kind: DiffSegmentKind) -> Color {
         switch kind {
-        case .unchanged: return .primary
-        case .added: return .green
-        case .removed: return .red
+        case .unchanged: return Color.primary
+        case .added: return Color.green
+        case .removed: return Color.red
         }
     }
 
