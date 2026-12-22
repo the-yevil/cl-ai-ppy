@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/the-yevil/cl-ai-ppy/releases/latest"><strong>Download Latest Release (.dmg)</strong></a> ·
   <a href="docs/FEATURES.md"><strong>Feature Guide &amp; Examples</strong></a> ·
   <a href="docs/ARCHITECTURE.md"><strong>Architecture &amp; Dev Guide</strong></a>
 </p>
@@ -75,7 +76,18 @@ See **[docs/FEATURES.md](docs/FEATURES.md)** for full examples and walkthroughs 
 
 ## Getting Started
 
-### Build & Run
+### Option 1: Download Pre-built `.dmg` (Recommended)
+1. Download `clAIppy.dmg` from the [Latest GitHub Release](https://github.com/the-yevil/cl-ai-ppy/releases/latest).
+2. Drag `clAIppy.app` into `/Applications`.
+3. Because release builds are ad-hoc signed (not Apple-notarized yet), on first launch either **right-click `clAIppy.app` → Open**, or run:
+   ```bash
+   xattr -cr /Applications/clAIppy.app
+   ```
+4. Press `⌘⇧V` to open **cl(AI)ppy**, then toggle **Launch at Login** (and **Direct Paste** / **Agent Server** if desired).
+
+*(A ready-to-use Homebrew Cask template is also included in [Casks/claippy.rb](Casks/claippy.rb).)*
+
+### Option 2: Build & Run from Source
 ```bash
 swift build -c release
 swift run clAIppy
