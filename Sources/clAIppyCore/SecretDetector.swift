@@ -13,17 +13,20 @@ public struct SecretInfo: Equatable, Hashable, Sendable {
     public let matchCount: Int
     public let redactedText: String
     public let expiresAt: Date?
+    public let vaultedName: String?
 
     public init(
         kindLabel: String,
         matchCount: Int,
         redactedText: String,
-        expiresAt: Date?
+        expiresAt: Date?,
+        vaultedName: String? = nil
     ) {
         self.kindLabel = kindLabel
         self.matchCount = matchCount
         self.redactedText = redactedText
         self.expiresAt = expiresAt
+        self.vaultedName = vaultedName
     }
 
     public func keepingIndefinitely() -> SecretInfo {
@@ -31,7 +34,18 @@ public struct SecretInfo: Equatable, Hashable, Sendable {
             kindLabel: kindLabel,
             matchCount: matchCount,
             redactedText: redactedText,
-            expiresAt: nil
+            expiresAt: nil,
+            vaultedName: vaultedName
+        )
+    }
+
+    public func withVaultedName(_ name: String?) -> SecretInfo {
+        SecretInfo(
+            kindLabel: kindLabel,
+            matchCount: matchCount,
+            redactedText: redactedText,
+            expiresAt: expiresAt,
+            vaultedName: name
         )
     }
 
@@ -94,12 +108,20 @@ public enum SecretDetector {
                 keepPrefix: 0,
                 replacementOverride: nil
             ),
-            // OpenAI / Anthropic / Stripe secret keys
+            // OpenAI / Anthropic / OpenRouter / Stripe secret keys
             PatternRule(
                 kind: .apiKey,
-                regex: compile("\\b(?:sk-(?:proj-|ant-)?|sk_(?:live|test)_|rk_(?:live|test)_)[A-Za-z0-9_-]{16,}\\b"),
+                regex: compile("\\b(?:sk-(?:proj-|ant-|or-v1-)?|sk_(?:live|test)_|rk_(?:live|test)_)[A-Za-z0-9_-]{16,}\\b"),
                 secretGroup: 0,
                 keepPrefix: 3,
+                replacementOverride: nil
+            ),
+            // Groq / xAI / Perplexity / Replicate LLM API keys
+            PatternRule(
+                kind: .apiKey,
+                regex: compile("\\b(?:gsk_|xai-|pplx-|r8_)[A-Za-z0-9_-]{20,}\\b"),
+                secretGroup: 0,
+                keepPrefix: 4,
                 replacementOverride: nil
             ),
             // GitHub personal access tokens

@@ -898,4 +898,86 @@ struct ClAIppyTests {
         let filesAfter = try FileManager.default.contentsOfDirectory(atPath: imagesDir.path)
         #expect(filesAfter.isEmpty)
     }
+
+    // MARK: - Auto-Vaulting, Touch ID Auth, & Secret CLI Tests
+
+    @Test("Copied LLM and API keys auto-vault for MCP/local programs without duplicates or overwrites")
+    func autoVaultsDetectedLLMKeys() throws {
+        let pasteboard = MockPasteboardClient()
+        let defaults = makeEphemeralDefaults()
+        let vault = SecretVaultManager(store: InMemorySecretVaultStore())
+        let manager = ClipboardManager(
+            pasteboard: pasteboard,
+            historyStore: InMemoryHistoryStore(),
+            userDefaults: defaults,
+            captureInitialItem: false,
+            startImmediately: false,
+            frontmostAppProvider: { SourceAppInfo(name: "Safari", bundleID: "com.apple.Safari") }
+        )
+        manager.onSecretDetected = { text, _, sourceApp in
+            vault.autoSaveDetectedSecret(from: text, sourceAppName: sourceApp)
+        }
+
+        #expect(manager.autoVaultSecrets == true)
+
+        // Copy OpenAI key -> auto-vaults as OPENAI_API_KEY
+        let key1 = "sk-proj-1234567890abcdef9a2f"
+        pasteboard.simulateCopy(.text(key1))
+        manager.checkClipboard()
+        #expect(manager.history.first?.secretInfo?.vaultedName == "OPENAI_API_KEY")
+        #expect(try vault.get(name: "OPENAI_API_KEY")?.value == key1)
+
+        // Copy same key again -> reuses OPENAI_API_KEY (no duplicate)
+        pasteboard.simulateCopy(.text("unrelated text"))
+        manager.checkClipboard()
+        pasteboard.simulateCopy(.text(key1))
+        manager.checkClipboard()
+        #expect(vault.secrets.count == 1)
+
+        // Copy a DIFFERENT OpenAI key -> saves as OPENAI_API_KEY_2 without overwriting key1
+        let key2 = "sk-proj-9999999999abcdef1111"
+        pasteboard.simulateCopy(.text(key2))
+        manager.checkClipboard()
+        #expect(manager.history.first?.secretInfo?.vaultedName == "OPENAI_API_KEY_2")
+        #expect(try vault.get(name: "OPENAI_API_KEY")?.value == key1)
+        #expect(try vault.get(name: "OPENAI_API_KEY_2")?.value == key2)
+
+        // Copy a Groq LLM key -> saves as GROQ_API_KEY
+        let groqKey = "gsk_1234567890abcdefghij5678"
+        pasteboard.simulateCopy(.text(groqKey))
+        manager.checkClipboard()
+        #expect(manager.history.first?.secretInfo?.vaultedName == "GROQ_API_KEY")
+        #expect(try vault.get(name: "GROQ_API_KEY")?.value == groqKey)
+    }
+
+    @Test("BiometricAuthManager gates secret reveal via LocalAuthentication authenticator")
+    func biometricAuthManagerFlow() async {
+        let mockAuth = MockBiometricAuthenticator(shouldSucceed: true)
+        let manager = BiometricAuthManager(authenticator: mockAuth)
+
+        let granted = await manager.authenticate(reason: "display secret 'OPENAI_API_KEY'")
+        #expect(granted == true)
+        #expect(manager.isAuthenticating == false)
+        #expect(mockAuth.lastReason == "display secret 'OPENAI_API_KEY'")
+
+        mockAuth.shouldSucceed = false
+        let denied = await manager.authenticate(reason: "display secret 'OPENAI_API_KEY'")
+        #expect(denied == false)
+        #expect(manager.isAuthenticating == false)
+    }
+
+    @Test("SecretCLI supports set, list, get, and delete for local programs")
+    func secretCLICommands() throws {
+        let store = InMemorySecretVaultStore()
+
+        #expect(SecretCLI.run(arguments: ["set", "ANTHROPIC_API_KEY", "sk-ant-1234567890abcdef"], store: store) == 0)
+        #expect(try store.loadEntry(named: "ANTHROPIC_API_KEY")?.value == "sk-ant-1234567890abcdef")
+
+        #expect(SecretCLI.run(arguments: ["list"], store: store) == 0)
+        #expect(SecretCLI.run(arguments: ["get", "ANTHROPIC_API_KEY"], store: store) == 0)
+        #expect(SecretCLI.run(arguments: ["get", "MISSING_KEY"], store: store) == 1)
+
+        #expect(SecretCLI.run(arguments: ["delete", "ANTHROPIC_API_KEY"], store: store) == 0)
+        #expect(try store.loadEntry(named: "ANTHROPIC_API_KEY") == nil)
+    }
 }

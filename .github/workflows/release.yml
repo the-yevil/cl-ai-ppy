@@ -1,0 +1,67 @@
+name: Release DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.2.0)"
+        required: true
+        default: "v1.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build universal clAIppy.dmg
+        run: |
+          ARCH=universal VERSION="${{ steps.version.outputs.version }}" ./package.sh
+          shasum -a 256 clAIppy.dmg > clAIppy.dmg.sha256
+          ls -lh clAIppy.dmg clAIppy.dmg.sha256
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "cl(AI)ppy ${{ steps.version.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            clAIppy.dmg
+            clAIppy.dmg.sha256
+          body: |
+            ## cl(AI)ppy ${{ steps.version.outputs.tag }}
+
+            Native Swift 6 macOS menu bar clipboard manager with Secret Shield, FIFO Copy-Queue, inline Diff, Smart Pipes, Keychain Secret Vault, local REST & MCP server, and configurable history retention.
+
+            ### Install
+            1. Download **`clAIppy.dmg`** below (universal Apple Silicon + Intel binary).
+            2. Drag **`clAIppy.app`** into `/Applications`.
+            3. Since this build is ad-hoc signed, on first launch either **right-click `clAIppy.app` → Open** or run:
+               ```bash
+               xattr -cr /Applications/clAIppy.app
+               ```
+            4. Press `⌘⇧V` to summon **cl(AI)ppy**!

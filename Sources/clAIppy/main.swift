@@ -1,8 +1,13 @@
 import clAIppyCore
 import Foundation
 
-if CommandLine.arguments.contains("--mcp") {
+let args = Array(CommandLine.arguments.dropFirst())
+
+if args.contains("--mcp") {
     MCPStdioBridge.run()
+} else if args.first == "secret" {
+    let code = SecretCLI.run(arguments: Array(args.dropFirst()))
+    exit(code)
 } else {
     ClAIppyApp.main()
 }

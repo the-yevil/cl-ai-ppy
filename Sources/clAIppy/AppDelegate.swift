@@ -18,6 +18,7 @@ final class PopoverState: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var selectedAppFilter: String?
     @Published var selectedIndex: Int = 0
+    @Published var keyboardScrollTrigger: UUID = UUID()
     @Published var focusTrigger: UUID = UUID()
 
     // Inline sub-modes & views
@@ -63,6 +64,7 @@ final class PopoverState: ObservableObject {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let clipboardManager = ClipboardManager()
     private let secretVaultManager = SecretVaultManager()
+    private let biometricAuthManager = BiometricAuthManager()
     private lazy var agentServerManager = AgentServerManager(
         clipboardManager: clipboardManager,
         secretVault: secretVaultManager
@@ -84,6 +86,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        clipboardManager.onSecretDetected = { [weak self] text, _, sourceApp in
+            self?.secretVaultManager.autoSaveDetectedSecret(from: text, sourceAppName: sourceApp)
+        }
         _ = agentServerManager
         setupStatusItem()
         setupPanel()
@@ -151,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             clipboardManager: clipboardManager,
             secretVaultManager: secretVaultManager,
             agentServerManager: agentServerManager,
+            biometricAuthManager: biometricAuthManager,
             launchAtLoginManager: launchAtLoginManager,
             directPasteManager: directPasteManager,
             state: popoverState,
@@ -177,6 +183,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onCopyWithoutDismissing: { [weak self] text in
                 self?.clipboardManager.copyRawText(text)
+            },
+            onRefocusPanel: { [weak self] in
+                self?.refocusPanel()
             },
             onCompleteStitch: { [weak self] in
                 self?.completeStitch()
@@ -280,6 +289,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func closePanel() {
         removeEventMonitors()
         panel?.orderOut(nil)
+    }
+
+    private func refocusPanel() {
+        guard let panel, panel.isVisible else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
     }
 
     private func positionPanel(_ panel: NSPanel) {
@@ -445,7 +460,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let panel = self.panel, panel.isVisible else { return }
+                guard let self,
+                      !self.biometricAuthManager.isAuthenticating,
+                      let panel = self.panel,
+                      panel.isVisible else { return }
                 let mouseLocation = NSEvent.mouseLocation
                 if !panel.frame.contains(mouseLocation) {
                     self.closePanel()
@@ -514,10 +532,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let items = currentFilteredItems()
 
-        // Arrow navigation
+        // Arrow navigation (triggers programmatic scroll only for keyboard movement)
         if event.keyCode == UInt16(kVK_DownArrow) {
             if !items.isEmpty {
                 popoverState.selectedIndex = min(popoverState.selectedIndex + 1, items.count - 1)
+                popoverState.keyboardScrollTrigger = UUID()
             }
             return nil
         }
@@ -525,6 +544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if event.keyCode == UInt16(kVK_UpArrow) {
             if !items.isEmpty {
                 popoverState.selectedIndex = max(popoverState.selectedIndex - 1, 0)
+                popoverState.keyboardScrollTrigger = UUID()
             }
             return nil
         }
@@ -638,6 +658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - NSWindowDelegate
 
     func windowDidResignKey(_ notification: Notification) {
+        guard !biometricAuthManager.isAuthenticating else { return }
         closePanel()
     }
 }

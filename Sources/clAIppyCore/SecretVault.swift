@@ -291,6 +291,39 @@ public final class SecretVaultManager: ObservableObject {
         refresh()
     }
 
+    /// Automatically stores a detected LLM/API key in the encrypted Keychain Vault so it is
+    /// immediately available via MCP and local programs. Deduplicates by value and avoids
+    /// overwriting existing keys with different values.
+    @discardableResult
+    public func autoSaveDetectedSecret(from text: String, sourceAppName: String? = nil) -> String? {
+        let draft = Self.suggestDraft(from: text)
+        let baseName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = draft.value
+        guard !baseName.isEmpty, !value.isEmpty else { return nil }
+
+        // If the exact secret value is already stored, reuse its existing Vault name.
+        if let allEntries = try? store.loadAllEntries(),
+           let existing = allEntries.first(where: { $0.value == value }) {
+            return existing.name
+        }
+
+        // Choose a non-colliding name if baseName already holds a different key.
+        var candidateName = baseName
+        var suffix = 2
+        while (try? store.loadEntry(named: candidateName)) != nil {
+            candidateName = "\(baseName)_\(suffix)"
+            suffix += 1
+        }
+
+        let note = sourceAppName.map { "Auto-vaulted from \($0)" } ?? "Auto-vaulted from clipboard"
+        do {
+            _ = try set(name: candidateName, value: value, note: note)
+            return candidateName
+        } catch {
+            return nil
+        }
+    }
+
     nonisolated public static func maskValue(_ value: String) -> String {
         if let analyzed = SecretDetector.analyze(value) {
             return ClipboardContent.sanitizeSingleLinePreview(analyzed.redactedText, maxLength: 40)
@@ -323,8 +356,13 @@ public final class SecretVaultManager: ObservableObject {
         }
 
         if trimmed.hasPrefix("sk-ant-") { return ("ANTHROPIC_API_KEY", trimmed) }
+        if trimmed.hasPrefix("sk-or-") { return ("OPENROUTER_API_KEY", trimmed) }
         if trimmed.hasPrefix("sk_live_") || trimmed.hasPrefix("sk_test_") { return ("STRIPE_SECRET_KEY", trimmed) }
         if trimmed.hasPrefix("sk-") { return ("OPENAI_API_KEY", trimmed) }
+        if trimmed.hasPrefix("gsk_") { return ("GROQ_API_KEY", trimmed) }
+        if trimmed.hasPrefix("xai-") { return ("XAI_API_KEY", trimmed) }
+        if trimmed.hasPrefix("pplx-") { return ("PERPLEXITY_API_KEY", trimmed) }
+        if trimmed.hasPrefix("r8_") { return ("REPLICATE_API_TOKEN", trimmed) }
         if trimmed.hasPrefix("ghp_") || trimmed.hasPrefix("github_pat_") { return ("GITHUB_TOKEN", trimmed) }
         if trimmed.hasPrefix("AKIA") || trimmed.hasPrefix("ASIA") { return ("AWS_ACCESS_KEY_ID", trimmed) }
         if trimmed.hasPrefix("AIza") { return ("GOOGLE_API_KEY", trimmed) }

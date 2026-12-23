@@ -256,6 +256,29 @@ struct SettingsView: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                 }
+
+                Divider()
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Auto-Vault Copied API / LLM Keys")
+                            .font(.system(size: 12))
+                        Text("Save detected keys to Keychain for MCP & local CLI (Touch ID to view)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { clipboardManager.autoVaultSecrets },
+                            set: { clipboardManager.setAutoVaultSecrets($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                }
             }
             .padding(10)
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))

@@ -213,9 +213,14 @@ Turn **cl(AI)ppy** into a local clipboard & secret hub for AI coding agents (Ant
 
 ### macOS Keychain Secret Vault
 Click the **key icon (`🔑`)** in the toolbar to open **Secret Vault**:
-* **Encrypted Storage:** Named secrets (e.g., `OPENAI_API_KEY`, `GITHUB_TOKEN`) are stored in macOS Keychain (`kSecClassGenericPassword`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) — never written in plain text.
-* **One-Click Save from Clipboard:** Click the key icon on any detected secret row (or **Save to Keychain Vault…** from any text row's menu). cl(AI)ppy automatically suggests a name and strips `KEY=VALUE` wrappers for you.
-* **Masked List Previews:** The Vault list shows only masked previews (`sk-••••9a2f`) until you copy or fetch a specific secret by name.
+* **Auto-Vaulting for LLM & API Keys (On by default):** Whenever you copy an OpenAI, Anthropic, Google Gemini, Groq, xAI, Perplexity, OpenRouter, Replicate, GitHub, AWS, Slack, HuggingFace, or Stripe key (or `.env` secret line), cl(AI)ppy automatically encrypts and stores it in macOS Keychain under a clean name (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.), deduplicating identical keys and numbering collisions (`OPENAI_API_KEY_2`).
+* **Touch ID / macOS Password Gate to Reveal:** Secrets are always masked (`sk-••••9a2f`) in both the history list and the Vault tab. Clicking the **Touch ID (`touchid`)** button prompts macOS **Touch ID / Apple Watch / login password** (`LocalAuthentication`) before displaying the plaintext value inline (and auto-hides it after 15 seconds or on popover close).
+* **Instant Access for Local Programs (`clAIppy secret`):** Local scripts and CLIs can read vaulted keys directly from Keychain without even enabling the HTTP server:
+  ```bash
+  OPENAI_API_KEY="$(/Applications/clAIppy.app/Contents/MacOS/clAIppy secret get OPENAI_API_KEY)" python app.py
+  /Applications/clAIppy.app/Contents/MacOS/clAIppy secret list
+  ```
+* **Encrypted Storage:** Named secrets are stored in macOS Keychain (`kSecClassGenericPassword`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) — never written in plain text.
 
 ### Local Agent Server (`127.0.0.1:41923`)
 Switch to the **Agent Server** tab and toggle it on:

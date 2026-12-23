@@ -38,6 +38,7 @@ public final class ClipboardManager: ObservableObject {
     public static let defaultItemRetention: RetentionPeriod = .thirtyDays
 
     private static let autoExpireSecretsKey = "com.claippy.autoExpireSecrets"
+    private static let autoVaultSecretsKey = "com.claippy.autoVaultSecrets"
     private static let ignoredAppsKey = "com.claippy.ignoredApps"
     private static let persistHistoryKey = "com.claippy.persistHistory"
     private static let imageRetentionDaysKey = "com.claippy.imageRetentionDays"
@@ -47,10 +48,15 @@ public final class ClipboardManager: ObservableObject {
     @Published public private(set) var isQueueModeEnabled: Bool = false
     @Published public private(set) var queue: [ClipboardItem] = []
     @Published public private(set) var autoExpireSecrets: Bool
+    @Published public private(set) var autoVaultSecrets: Bool
     @Published public private(set) var ignoredApps: [IgnoredAppEntry] = []
     @Published public private(set) var persistHistory: Bool
     @Published public private(set) var imageRetention: RetentionPeriod
     @Published public private(set) var itemRetention: RetentionPeriod
+
+    /// Optional handler invoked when a secret is detected and `autoVaultSecrets` is enabled.
+    /// Returns the Keychain Vault name under which the secret was stored.
+    public var onSecretDetected: (@MainActor (_ text: String, _ secretInfo: SecretInfo, _ sourceAppName: String?) -> String?)?
 
     public let maxHistory: Int
     public let maxImages: Int
@@ -94,6 +100,12 @@ public final class ClipboardManager: ObservableObject {
             self.autoExpireSecrets = true
         } else {
             self.autoExpireSecrets = userDefaults.bool(forKey: Self.autoExpireSecretsKey)
+        }
+
+        if userDefaults.object(forKey: Self.autoVaultSecretsKey) == nil {
+            self.autoVaultSecrets = true
+        } else {
+            self.autoVaultSecrets = userDefaults.bool(forKey: Self.autoVaultSecretsKey)
         }
 
         if userDefaults.object(forKey: Self.persistHistoryKey) == nil {
@@ -301,6 +313,11 @@ public final class ClipboardManager: ObservableObject {
         userDefaults.set(enabled, forKey: Self.autoExpireSecretsKey)
     }
 
+    public func setAutoVaultSecrets(_ enabled: Bool) {
+        autoVaultSecrets = enabled
+        userDefaults.set(enabled, forKey: Self.autoVaultSecretsKey)
+    }
+
     public func purgeExpiredSecrets() {
         purgeExpiredItems()
     }
@@ -463,8 +480,17 @@ public final class ClipboardManager: ObservableObject {
 
         if case .text(let string) = content {
             let expiration = autoExpireSecrets ? now.addingTimeInterval(secretExpirationInterval) : nil
-            secretInfo = SecretDetector.analyze(string, expirationDate: expiration)
-            pipeAnalysis = secretInfo == nil ? ClipboardTransformer.analyze(string) : nil
+            if var detected = SecretDetector.analyze(string, expirationDate: expiration) {
+                if autoVaultSecrets, let handler = onSecretDetected {
+                    let vaultedName = handler(string, detected, sourceApp.name)
+                    detected = detected.withVaultedName(vaultedName)
+                }
+                secretInfo = detected
+                pipeAnalysis = nil
+            } else {
+                secretInfo = nil
+                pipeAnalysis = ClipboardTransformer.analyze(string)
+            }
         } else {
             secretInfo = nil
             pipeAnalysis = nil

@@ -6,6 +6,7 @@ struct ClipboardPopoverView: View {
     @ObservedObject var clipboardManager: ClipboardManager
     @ObservedObject var secretVaultManager: SecretVaultManager
     @ObservedObject var agentServerManager: AgentServerManager
+    @ObservedObject var biometricAuthManager: BiometricAuthManager
     @ObservedObject var launchAtLoginManager: LaunchAtLoginManager
     @ObservedObject var directPasteManager: DirectPasteManager
     @ObservedObject var state: PopoverState
@@ -18,6 +19,7 @@ struct ClipboardPopoverView: View {
     let onStartQuickDiff: () -> Void
     let onCopyTransformedText: (String) -> Void
     let onCopyWithoutDismissing: (String) -> Void
+    let onRefocusPanel: () -> Void
     let onCompleteStitch: () -> Void
     let onClearHistory: () -> Void
     let onQuit: () -> Void
@@ -74,8 +76,10 @@ struct ClipboardPopoverView: View {
                 )
             } else if state.isShowingVaultServer {
                 VaultAndServerView(
+                    clipboardManager: clipboardManager,
                     secretVault: secretVaultManager,
                     agentServer: agentServerManager,
+                    biometricAuth: biometricAuthManager,
                     initialTab: state.vaultServerTab,
                     draft: state.vaultDraft,
                     onBack: {
@@ -83,7 +87,8 @@ struct ClipboardPopoverView: View {
                         state.vaultDraft = nil
                         state.focusTrigger = UUID()
                     },
-                    onCopyText: onCopyWithoutDismissing
+                    onCopyText: onCopyWithoutDismissing,
+                    onRefocusPanel: onRefocusPanel
                 )
             } else if state.isShowingSettings {
                 SettingsView(
@@ -571,10 +576,10 @@ struct ClipboardPopoverView: View {
                         }
                         .padding(6)
                     }
-                    .onChange(of: state.selectedIndex) { newIndex in
-                        guard filteredItems.indices.contains(newIndex) else { return }
+                    .onChange(of: state.keyboardScrollTrigger) { _ in
+                        guard filteredItems.indices.contains(state.selectedIndex) else { return }
                         withAnimation(.easeOut(duration: 0.1)) {
-                            proxy.scrollTo(filteredItems[newIndex].id, anchor: .center)
+                            proxy.scrollTo(filteredItems[state.selectedIndex].id)
                         }
                     }
                 }
@@ -1230,7 +1235,8 @@ private struct SecretBadgeView: View {
                 return " · Kept"
             }()
 
-            Text("\(secretInfo.kindLabel)\(suffix)")
+            let vaultTag = secretInfo.vaultedName.map { " · Vaulted: \($0)" } ?? ""
+            Text("\(secretInfo.kindLabel)\(suffix)\(vaultTag)")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(isSelected ? Color.white : Color.orange)
         }

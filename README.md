@@ -42,7 +42,7 @@
 - **Stitch Mode:** Toggle **Stitch** (`⌘S`), click 2+ clips in order, and merge them with **Newlines**, **Blank Line**, **Bullets**, **Commas**, or a **Code Block**.
 - **Source-App Filtering & Per-App Ignore List:** Filter clips by source app in one click (`All Apps | Terminal | Safari | …`), and ignore sensitive apps permanently (with built-in presets for 1Password, Keychain Access, Passwords, Bitwarden, and KeePassXC).
 - **On-Device Offline AI Transforms (macOS 26+):** Powered by Apple's `FoundationModels` framework — *Fix Broken Line Wraps*, *Turn into Markdown Table*, *Extract Action Items*, *Extract Core Error / Code*, and *Summarize Concisely* with zero cloud calls or API keys.
-- **Keychain Secret Vault & Local Agent Server (REST + MCP):** Save named secrets (e.g. `OPENAI_API_KEY`, `GITHUB_TOKEN`) encrypted in macOS Keychain right from any clipboard row, and expose a loopback-only (`127.0.0.1:41923`) Bearer-authenticated **REST API + MCP server** (`POST /mcp` and `clAIppy --mcp` stdio bridge) so AI agents (Antigravity, Claude Code, Cursor, scripts) can search clipboard history or read/write secrets cleanly.
+- **Keychain Secret Vault, Touch ID Reveal & Local Agent Server (REST + MCP + CLI):** Copied LLM/API keys (OpenAI, Anthropic, Gemini, Groq, xAI, Perplexity, OpenRouter, GitHub, AWS, Stripe, etc.) are **automatically vaulted** into encrypted macOS Keychain — instantly available via MCP (`POST /mcp` & `clAIppy --mcp`), loopback REST (`127.0.0.1:41923`), and local scripts (`clAIppy secret get OPENAI_API_KEY`) — while staying masked in the UI until revealed with **Touch ID or macOS password**.
 
 See **[docs/FEATURES.md](docs/FEATURES.md)** for full examples and walkthroughs of every feature.
 
