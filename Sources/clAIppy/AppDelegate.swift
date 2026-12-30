@@ -145,6 +145,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         captureManager.onAssetUpdated = { [weak self] asset in
             self?.memoryManager.indexCapturedAsset(asset)
         }
+        captureManager.onGIFRecordingFinished = { [weak self] asset in
+            self?.copyCapturedAssetToClipboard(asset)
+            self?.openPanel(initialRoute: .visualMemory(selectedAssetID: asset.id))
+        }
         agentServerManager.registerExternalMCPProvider(memoryManager)
         setupCommandProviders()
         setupStatusItem()
@@ -678,6 +682,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.openPanel(initialRoute: .visualMemory(selectedAssetID: asset.id))
             } catch CaptureError.cancelled {
                 // User pressed Esc
+            } catch CaptureError.screenRecordingPermissionDenied {
+                self.presentScreenRecordingPermissionAlert()
             } catch {
                 self.openPanel(initialRoute: .root)
                 self.popoverState.showToast(error.localizedDescription, isError: true)
@@ -695,6 +701,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let asset = try await self.captureManager.captureFullDisplay(sourceAppName: sourceApp)
                 self.copyCapturedAssetToClipboard(asset)
                 self.openPanel(initialRoute: .visualMemory(selectedAssetID: asset.id))
+            } catch CaptureError.screenRecordingPermissionDenied {
+                self.presentScreenRecordingPermissionAlert()
             } catch {
                 self.openPanel(initialRoute: .root)
                 self.popoverState.showToast(error.localizedDescription, isError: true)
@@ -726,10 +734,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 try await self.captureManager.startInteractiveGIFRecording(sourceAppName: sourceApp)
             } catch CaptureError.cancelled {
                 // User cancelled region drag
+            } catch CaptureError.screenRecordingPermissionDenied {
+                self.presentScreenRecordingPermissionAlert()
             } catch {
                 self.openPanel(initialRoute: .root)
                 self.popoverState.showToast(error.localizedDescription, isError: true)
             }
+        }
+    }
+
+    private func presentScreenRecordingPermissionAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Screen Recording Permission Required"
+        alert.informativeText = "Enable cl(AI)ppy under System Settings → Privacy & Security → Screen & System Audio Recording, then reopen cl(AI)ppy to capture screenshots and GIFs."
+        alert.addButton(withTitle: "Open Screen Recording Settings")
+        alert.addButton(withTitle: "Cancel")
+
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -912,6 +937,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Cmd+Q works anywhere
         if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "q" {
             NSApp.terminate(nil)
+            return nil
+        }
+
+        // Cmd+Shift+G works even while the launcher panel is key
+        if modifiers == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "g" {
+            toggleGIFRecording()
             return nil
         }
 

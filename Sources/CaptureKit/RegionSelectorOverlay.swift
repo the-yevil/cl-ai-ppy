@@ -4,14 +4,30 @@ import Foundation
 /// Interactive full-screen crosshair region picker (CleanShot / Gifox style).
 @MainActor
 public final class RegionSelectorOverlay {
-    private var windows: [OverlayWindow] = []
+    private var windows: [OverlayPanel] = []
     private var continuation: CheckedContinuation<CGRect?, Never>?
-    private var keyMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var globalKeyMonitor: Any?
 
     public init() {}
 
+    public var isSelecting: Bool {
+        continuation != nil
+    }
+
+    public func cancelIfActive() {
+        if continuation != nil {
+            finish(with: nil)
+        }
+    }
+
     public func selectRegion(prompt: String = "Drag to select region · Esc to cancel") async -> CGRect? {
-        await withCheckedContinuation { cont in
+        // Guard against re-entrant invocations leaking/double-resuming a CheckedContinuation
+        if continuation != nil {
+            finish(with: nil)
+        }
+
+        return await withCheckedContinuation { cont in
             self.continuation = cont
             presentOverlays(prompt: prompt)
         }
@@ -20,7 +36,7 @@ public final class RegionSelectorOverlay {
     private func presentOverlays(prompt: String) {
         NSCursor.crosshair.push()
 
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 { // Escape
                 self?.finish(with: nil)
                 return nil
@@ -28,18 +44,36 @@ public final class RegionSelectorOverlay {
             return event
         }
 
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 { // Escape
+                Task { @MainActor [weak self] in
+                    self?.finish(with: nil)
+                }
+            }
+        }
+
+        let mouse = NSEvent.mouseLocation
+        var targetWindow: OverlayPanel?
+        var targetCanvas: SelectionCanvasView?
+
+        NSApp.activate(ignoringOtherApps: true)
+
         for screen in NSScreen.screens {
-            let win = OverlayWindow(
+            let win = OverlayPanel(
                 contentRect: screen.frame,
-                styleMask: [.borderless],
+                styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
+            win.isFloatingPanel = true
             win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
             win.isOpaque = false
-            win.backgroundColor = .clear
+            // Tiny non-zero alpha guarantees macOS WindowServer always delivers mouse drags to the panel.
+            win.backgroundColor = NSColor.black.withAlphaComponent(0.01)
             win.hasShadow = false
             win.ignoresMouseEvents = false
+            win.acceptsMouseMovedEvents = true
+            win.hidesOnDeactivate = false
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
 
             let canvas = SelectionCanvasView(
@@ -50,18 +84,29 @@ public final class RegionSelectorOverlay {
                 self?.finish(with: selectedRect)
             }
             win.contentView = canvas
-            win.makeKeyAndOrderFront(nil)
+            win.orderFrontRegardless()
             windows.append(win)
+
+            if screen.frame.contains(mouse) || targetWindow == nil {
+                targetWindow = win
+                targetCanvas = canvas
+            }
         }
 
-        NSApp.activate(ignoringOtherApps: true)
-        windows.first?.makeKey()
+        targetWindow?.makeKeyAndOrderFront(nil)
+        if let canvas = targetCanvas {
+            targetWindow?.makeFirstResponder(canvas)
+        }
     }
 
     private func finish(with rect: CGRect?) {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        if let globalKeyMonitor {
+            NSEvent.removeMonitor(globalKeyMonitor)
+            self.globalKeyMonitor = nil
         }
         NSCursor.pop()
         for win in windows {
@@ -75,7 +120,7 @@ public final class RegionSelectorOverlay {
     }
 }
 
-private final class OverlayWindow: NSWindow {
+private final class OverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
@@ -106,6 +151,10 @@ private final class SelectionCanvasView: NSView {
     }
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .crosshair)
@@ -177,7 +226,7 @@ private final class SelectionCanvasView: NSView {
         } else {
             drawBadge(
                 text: prompt,
-                at: CGPoint(x: bounds.midX - 140, y: bounds.maxY - 64)
+                at: CGPoint(x: bounds.midX - 180, y: bounds.maxY - 64)
             )
         }
     }
@@ -196,7 +245,7 @@ private final class SelectionCanvasView: NSView {
             height: size.height + 8
         )
         let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        NSColor.black.withAlphaComponent(0.75).setFill()
+        NSColor.black.withAlphaComponent(0.78).setFill()
         path.fill()
         attrStr.draw(at: CGPoint(x: rect.minX + 8, y: rect.minY + 4))
     }

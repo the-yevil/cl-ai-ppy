@@ -3,7 +3,10 @@ import CoreGraphics
 import CoreImage
 import CoreMedia
 import Foundation
+import os
 import ScreenCaptureKit
+
+private let captureLog = Logger(subsystem: "com.yevvinogradov.claippy", category: "Capture")
 
 private final class FrameBufferOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private static let maxMemoryBudgetBytes = 96 * 1024 * 1024 // Hard 96 MB RAM cap during GIF capture
@@ -100,10 +103,12 @@ public final class CaptureManager: ObservableObject {
     public let capturesDirectory: URL
     public var onAssetCaptured: (@MainActor (CapturedAsset) -> Void)?
     public var onAssetUpdated: (@MainActor (CapturedAsset) -> Void)?
+    public var onGIFRecordingFinished: (@MainActor (CapturedAsset) -> Void)?
 
     private let ocrService: any OCRRecognizing
     private let metadataURL: URL
     private let regionSelector = RegionSelectorOverlay()
+    private let recordingHUD = RecordingOverlayHUD()
 
     private var activeStream: SCStream?
     private var activeFrameBuffer: FrameBufferOutput?
@@ -143,6 +148,11 @@ public final class CaptureManager: ObservableObject {
     // MARK: - Screenshot Capture
 
     public func captureInteractiveArea(sourceAppName: String?) async throws -> CapturedAsset {
+        guard CGPreflightScreenCaptureAccess() else {
+            _ = CGRequestScreenCaptureAccess()
+            throw CaptureError.screenRecordingPermissionDenied
+        }
+
         guard let cocoaRect = await regionSelector.selectRegion(
             prompt: "Drag to capture screenshot · Esc to cancel"
         ) else {
@@ -210,23 +220,50 @@ public final class CaptureManager: ObservableObject {
     ) async throws {
         guard !isRecordingGIF else { return }
 
+        guard CGPreflightScreenCaptureAccess() else {
+            captureLog.warning("Screen Recording permission not granted; requesting access.")
+            _ = CGRequestScreenCaptureAccess()
+            throw CaptureError.screenRecordingPermissionDenied
+        }
+
         guard let cocoaRect = await regionSelector.selectRegion(
-            prompt: "Drag region to record GIF · Click menu bar or press Stop to finish"
+            prompt: "Drag region to record GIF · Esc to cancel"
         ) else {
             throw CaptureError.cancelled
         }
 
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        try? await Task.sleep(nanoseconds: 140_000_000)
 
-        let content = try await shareableContent()
+        // Show floating Gifox-style red frame + Stop HUD first so we can exclude its window IDs from SCStream
+        recordingHUD.show(around: cocoaRect) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecordingGIF else { return }
+                if let asset = try? await self.stopGIFRecording() {
+                    self.onGIFRecordingFinished?(asset)
+                }
+            }
+        }
+
+        let content: SCShareableContent
+        do {
+            content = try await shareableContent()
+        } catch {
+            recordingHUD.hide()
+            throw error
+        }
+
         guard let (display, localSourceRect, scale) = resolveDisplayAndSourceRect(
             forCocoaRect: cocoaRect,
             displays: content.displays
         ) else {
+            recordingHUD.hide()
             throw CaptureError.noDisplayFound
         }
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let hudIDs = recordingHUD.windowIDs
+        let excludedWindows = content.windows.filter { hudIDs.contains($0.windowID) }
+        let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+
         let streamConfig = SCStreamConfiguration()
         let pixelDims = GIFEncoder.computeCapturePixelDimensions(
             logicalSize: localSourceRect.size,
@@ -237,6 +274,7 @@ public final class CaptureManager: ObservableObject {
         streamConfig.sourceRect = localSourceRect
         streamConfig.width = pixelDims.width
         streamConfig.height = pixelDims.height
+        streamConfig.scalesToFit = true
         streamConfig.queueDepth = 3
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(config.fps))
         streamConfig.showsCursor = true
@@ -245,8 +283,16 @@ public final class CaptureManager: ObservableObject {
         let buffer = FrameBufferOutput(fps: config.fps, maxDuration: config.maxDurationSeconds)
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: nil)
         let queue = DispatchQueue(label: "com.claippy.capture.gif", qos: .userInitiated)
-        try stream.addStreamOutput(buffer, type: .screen, sampleHandlerQueue: queue)
-        try await stream.startCapture()
+        do {
+            try stream.addStreamOutput(buffer, type: .screen, sampleHandlerQueue: queue)
+            try await stream.startCapture()
+        } catch {
+            recordingHUD.hide()
+            captureLog.error("SCStream startCapture failed: \(error.localizedDescription, privacy: .public)")
+            throw CaptureError.captureFailed(error.localizedDescription)
+        }
+
+        captureLog.info("Started GIF recording (\(pixelDims.width)x\(pixelDims.height) @ \(config.fps)fps)")
 
         activeStream = stream
         activeFrameBuffer = buffer
@@ -263,8 +309,11 @@ public final class CaptureManager: ObservableObject {
                 guard let self, let start = self.recordingStartTime else { return }
                 let elapsed = Date().timeIntervalSince(start)
                 self.recordingElapsedSeconds = elapsed
+                self.recordingHUD.updateElapsed(elapsed)
                 if let maxDur = self.recordingConfig?.maxDurationSeconds, elapsed >= maxDur {
-                    _ = try? await self.stopGIFRecording()
+                    if let asset = try? await self.stopGIFRecording() {
+                        self.onGIFRecordingFinished?(asset)
+                    }
                 }
             }
         }
@@ -272,6 +321,7 @@ public final class CaptureManager: ObservableObject {
 
     @discardableResult
     public func stopGIFRecording() async throws -> CapturedAsset {
+        recordingHUD.hide()
         guard isRecordingGIF, let stream = activeStream, let buffer = activeFrameBuffer else {
             throw CaptureError.noFramesRecorded
         }
@@ -394,6 +444,7 @@ public final class CaptureManager: ObservableObject {
         config.sourceRect = sourceRect
         config.width = max(2, Int(sourceRect.width * scale))
         config.height = max(2, Int(sourceRect.height * scale))
+        config.scalesToFit = true
         config.showsCursor = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
 
