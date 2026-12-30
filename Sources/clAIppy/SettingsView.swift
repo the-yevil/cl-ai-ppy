@@ -1,14 +1,22 @@
+import CaptureKit
 import clAIppyCore
+import LauncherCore
+import MemoryKit
 import SwiftUI
+import UtilitiesKit
 
 struct SettingsView: View {
     @ObservedObject var clipboardManager: ClipboardManager
     @ObservedObject var launchAtLoginManager: LaunchAtLoginManager
     @ObservedObject var directPasteManager: DirectPasteManager
     @ObservedObject var agentServerManager: AgentServerManager
+    @ObservedObject var commandRegistry: CommandRegistry
+    @ObservedObject var memoryManager: MemoryManager
+    @ObservedObject var state: PopoverState
 
     let onOpenIgnoredApps: () -> Void
     let onOpenVaultServer: () -> Void
+    let onOpenScriptsFolder: () -> Void
     let onBack: () -> Void
 
     @State private var purgeFeedback: String?
@@ -19,6 +27,7 @@ struct SettingsView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    launcherModulesSection
                     storageSection
                     behaviorSection
                     shortcutsAndLinksSection
@@ -27,6 +36,181 @@ struct SettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Launcher Modules
+
+    private var launcherModulesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("Launcher & Modules (⌥Space)")
+
+            VStack(alignment: .leading, spacing: 8) {
+                providerToggleRow(
+                    title: "Applications",
+                    subtitle: "Fuzzy-launch installed macOS apps",
+                    icon: "square.grid.2x2",
+                    providerID: AppLauncherProvider.providerID
+                )
+                Divider()
+                providerToggleRow(
+                    title: "Calculator & Converter",
+                    subtitle: "Inline math, percentages, units & hex/binary",
+                    icon: "function",
+                    providerID: CalculatorProvider.providerID
+                )
+                Divider()
+                providerToggleRow(
+                    title: "Window Management",
+                    subtitle: "Tile & snap windows via Accessibility",
+                    icon: "macwindow.on.rectangle",
+                    providerID: WindowManagerProvider.providerID
+                )
+                Divider()
+                HStack {
+                    providerToggleRow(
+                        title: "Script Commands",
+                        subtitle: "Run custom .sh/.py/.swift scripts",
+                        icon: "terminal",
+                        providerID: ScriptCommandProvider.providerID
+                    )
+                    Button("Folder…", action: onOpenScriptsFolder)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+                Divider()
+                providerToggleRow(
+                    title: "Screenshots & GIFs",
+                    subtitle: "Area/screen capture, Gifox-style GIFs & Vision OCR",
+                    icon: "camera.viewfinder",
+                    providerID: CaptureCommandProvider.providerID
+                )
+                Divider()
+                providerToggleRow(
+                    title: "Memory, Voice & Todos",
+                    subtitle: "Local semantic search, voice brain-dump & reminders",
+                    icon: "brain.head.profile",
+                    providerID: MemoryCommandProvider.providerID
+                )
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Ollama Local LLM Fallback")
+                            .font(.system(size: 12))
+                        Text("Use localhost Ollama when Apple FoundationModels isn't available")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { memoryManager.llmConfig.useOllamaFallback },
+                            set: { enabled in
+                                var cfg = memoryManager.llmConfig
+                                cfg.useOllamaFallback = enabled
+                                memoryManager.saveLLMConfig(cfg)
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                }
+
+                if memoryManager.llmConfig.useOllamaFallback {
+                    HStack(spacing: 6) {
+                        TextField(
+                            "http://127.0.0.1:11434",
+                            text: Binding(
+                                get: { memoryManager.llmConfig.ollamaEndpoint },
+                                set: { val in
+                                    var cfg = memoryManager.llmConfig
+                                    cfg.ollamaEndpoint = val
+                                    memoryManager.saveLLMConfig(cfg)
+                                }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+
+                        TextField(
+                            "llama3.2",
+                            text: Binding(
+                                get: { memoryManager.llmConfig.ollamaModel },
+                                set: { val in
+                                    var cfg = memoryManager.llmConfig
+                                    cfg.ollamaModel = val
+                                    memoryManager.saveLLMConfig(cfg)
+                                }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 96)
+                    }
+                }
+
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Center Clipboard Window")
+                            .font(.system(size: 12))
+                        Text("Open ⌘⇧V centered on screen instead of under the menu bar")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { state.centerClipboardPopover },
+                            set: { state.setCenterClipboardPopover($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                }
+
+                Text("Shortcuts: ⌥Space Launcher · ⌘⇧V Clipboard · ⌘⇧B Queue · ⌘⇧T Brain-Dump · ⌘⇧G GIF · ⌘K Actions")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func providerToggleRow(
+        title: String,
+        subtitle: String,
+        icon: String,
+        providerID: String
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12))
+                Text(subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { commandRegistry.isProviderEnabled(providerID) },
+                    set: { commandRegistry.setProvider(providerID, enabled: $0) }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+        }
     }
 
     // MARK: - Header

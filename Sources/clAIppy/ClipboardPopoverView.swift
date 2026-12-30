@@ -1,5 +1,6 @@
 import AppKit
 import clAIppyCore
+import LauncherCore
 import SwiftUI
 
 struct ClipboardPopoverView: View {
@@ -11,6 +12,9 @@ struct ClipboardPopoverView: View {
     @ObservedObject var directPasteManager: DirectPasteManager
     @ObservedObject var state: PopoverState
 
+    let showLauncherBackButton: Bool
+    let onBackToLauncher: () -> Void
+    let onOpenRoute: (PaletteRoute) -> Void
     let onSelectItem: (ClipboardItem) -> Void
     let onSelectRedacted: (ClipboardItem) -> Void
     let onKeepSecret: (ClipboardItem) -> Void
@@ -44,78 +48,8 @@ struct ClipboardPopoverView: View {
     }
 
     var body: some View {
-        Group {
-            if let diffPair = state.activeDiff {
-                ClipboardDiffView(
-                    older: diffPair.older,
-                    newer: diffPair.newer,
-                    onSwap: { state.activeDiff = diffPair.swapped() },
-                    onBack: {
-                        state.activeDiff = nil
-                        state.focusTrigger = UUID()
-                    },
-                    onCopyText: onCopyTransformedText
-                )
-            } else if let aiRequest = state.activeAITransform {
-                AITransformView(
-                    item: aiRequest.item,
-                    selectedPreset: aiRequest.preset,
-                    onBack: {
-                        state.activeAITransform = nil
-                        state.focusTrigger = UUID()
-                    },
-                    onCopyText: onCopyTransformedText
-                )
-            } else if state.isShowingIgnoredApps {
-                IgnoredAppsView(
-                    clipboardManager: clipboardManager,
-                    onBack: {
-                        state.isShowingIgnoredApps = false
-                        state.focusTrigger = UUID()
-                    }
-                )
-            } else if state.isShowingVaultServer {
-                VaultAndServerView(
-                    clipboardManager: clipboardManager,
-                    secretVault: secretVaultManager,
-                    agentServer: agentServerManager,
-                    biometricAuth: biometricAuthManager,
-                    initialTab: state.vaultServerTab,
-                    draft: state.vaultDraft,
-                    onBack: {
-                        state.isShowingVaultServer = false
-                        state.vaultDraft = nil
-                        state.focusTrigger = UUID()
-                    },
-                    onCopyText: onCopyWithoutDismissing,
-                    onRefocusPanel: onRefocusPanel
-                )
-            } else if state.isShowingSettings {
-                SettingsView(
-                    clipboardManager: clipboardManager,
-                    launchAtLoginManager: launchAtLoginManager,
-                    directPasteManager: directPasteManager,
-                    agentServerManager: agentServerManager,
-                    onOpenIgnoredApps: {
-                        state.isShowingSettings = false
-                        state.isShowingIgnoredApps = true
-                    },
-                    onOpenVaultServer: {
-                        state.isShowingSettings = false
-                        state.vaultDraft = nil
-                        state.vaultServerTab = .server
-                        state.isShowingVaultServer = true
-                    },
-                    onBack: {
-                        state.isShowingSettings = false
-                        state.focusTrigger = UUID()
-                    }
-                )
-            } else {
-                mainHistoryView
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        mainHistoryView
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var mainHistoryView: some View {
@@ -166,11 +100,23 @@ struct ClipboardPopoverView: View {
 
     private var searchHeader: some View {
         HStack(spacing: 8) {
+            if showLauncherBackButton {
+                Button(action: onBackToLauncher) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help("Back to Launcher (Esc)")
+            }
+
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
                 .font(.system(size: 13, weight: .medium))
 
-            TextField("Search cl(AI)ppy…", text: $state.searchQuery)
+            TextField("Search clipboard…", text: $state.searchQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .focused($isSearchFocused)
@@ -298,8 +244,7 @@ struct ClipboardPopoverView: View {
 
             Button {
                 state.vaultDraft = nil
-                state.vaultServerTab = .vault
-                state.isShowingVaultServer = true
+                onOpenRoute(.vault(initialTab: "vault"))
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "key.fill")
@@ -323,7 +268,7 @@ struct ClipboardPopoverView: View {
             )
 
             Button {
-                state.isShowingIgnoredApps = true
+                onOpenRoute(.ignoredApps)
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "nosign")
@@ -607,6 +552,7 @@ struct ClipboardPopoverView: View {
             onApplyTransform: { output in onCopyTransformedText(output) },
             onRunAITransform: { preset in
                 state.activeAITransform = AITransformRequest(item: item, preset: preset)
+                onOpenRoute(.aiTransform)
             },
             onDiffPick: { handleDiffPick(item) },
             onEnqueue: { clipboardManager.enqueue(item) },
@@ -626,8 +572,7 @@ struct ClipboardPopoverView: View {
         guard let text = item.content.textValue else { return }
         let suggested = SecretVaultManager.suggestDraft(from: text)
         state.vaultDraft = VaultDraft(name: suggested.name, value: suggested.value)
-        state.vaultServerTab = .vault
-        state.isShowingVaultServer = true
+        onOpenRoute(.vault(initialTab: "vault"))
     }
 
     private func ignoreSourceApp(for item: ClipboardItem) {
@@ -660,6 +605,7 @@ struct ClipboardPopoverView: View {
                     ? DiffPair(older: anchor, newer: item)
                     : DiffPair(older: item, newer: anchor)
                 state.diffAnchorItem = nil
+                onOpenRoute(.diff)
                 return
             }
         }
@@ -678,6 +624,7 @@ struct ClipboardPopoverView: View {
                     ? DiffPair(older: anchor, newer: item)
                     : DiffPair(older: item, newer: anchor)
                 state.diffAnchorItem = nil
+                onOpenRoute(.diff)
             }
         } else {
             state.diffAnchorItem = item
@@ -795,7 +742,7 @@ struct ClipboardPopoverView: View {
             Spacer()
 
             Button {
-                state.isShowingSettings = true
+                onOpenRoute(.settings)
             } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: 11.5, weight: .medium))
@@ -814,7 +761,7 @@ struct ClipboardPopoverView: View {
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(clipboardManager.history.isEmpty ? Color.secondary.opacity(0.45) : Color.secondary)
             .disabled(clipboardManager.history.isEmpty)
-            .help("Clear history (⌘K)")
+            .help("Clear history (⌘⇧⌫)")
 
             Text("·")
                 .foregroundStyle(.tertiary)

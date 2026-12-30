@@ -1,8 +1,12 @@
 import AppKit
+import CaptureKit
 import Carbon.HIToolbox
 import clAIppyCore
 import Combine
+import LauncherCore
+import MemoryKit
 import SwiftUI
+import UtilitiesKit
 
 struct DiffPair: Equatable {
     let older: ClipboardItem
@@ -15,20 +19,29 @@ struct DiffPair: Equatable {
 
 @MainActor
 final class PopoverState: ObservableObject {
+    private static let centerClipboardKey = "com.claippy.launcher.centerClipboardPopover"
+
+    // Unified Command Palette state
+    @Published var paletteQuery: String = ""
+    @Published var paletteSelectedIndex: Int = 0
+    @Published var isActionPanelOpen: Bool = false
+    @Published var actionPanelQuery: String = ""
+    @Published var actionPanelSelectedIndex: Int = 0
+    @Published var toastMessage: String?
+    @Published var toastIsError: Bool = false
+    @Published var centerClipboardPopover: Bool
+
+    // Clipboard History state
     @Published var searchQuery: String = ""
     @Published var selectedAppFilter: String?
     @Published var selectedIndex: Int = 0
     @Published var keyboardScrollTrigger: UUID = UUID()
     @Published var focusTrigger: UUID = UUID()
 
-    // Inline sub-modes & views
+    // Inline sub-view payloads
     @Published var diffAnchorItem: ClipboardItem?
     @Published var activeDiff: DiffPair?
     @Published var activeAITransform: AITransformRequest?
-    @Published var isShowingIgnoredApps: Bool = false
-    @Published var isShowingVaultServer: Bool = false
-    @Published var isShowingSettings: Bool = false
-    @Published var vaultServerTab: VaultServerTab = .vault
     @Published var vaultDraft: VaultDraft?
 
     // Stitch Mode
@@ -36,23 +49,54 @@ final class PopoverState: ObservableObject {
     @Published var stitchedItemIDs: [UUID] = []
     @Published var stitchSeparator: StitchSeparator = .newline
 
-    var isShowingOverlayView: Bool {
-        activeDiff != nil
-            || activeAITransform != nil
-            || isShowingIgnoredApps
-            || isShowingVaultServer
-            || isShowingSettings
+    private var toastDismissTask: Task<Void, Never>?
+
+    init(userDefaults: UserDefaults = .standard) {
+        self.centerClipboardPopover = userDefaults.bool(forKey: Self.centerClipboardKey)
+    }
+
+    func setCenterClipboardPopover(_ enabled: Bool) {
+        centerClipboardPopover = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.centerClipboardKey)
+    }
+
+    func toggleActionPanel() {
+        if isActionPanelOpen {
+            closeActionPanel()
+        } else {
+            actionPanelQuery = ""
+            actionPanelSelectedIndex = 0
+            isActionPanelOpen = true
+        }
+    }
+
+    func closeActionPanel() {
+        isActionPanelOpen = false
+        actionPanelQuery = ""
+        actionPanelSelectedIndex = 0
+    }
+
+    func showToast(_ message: String, isError: Bool = false) {
+        toastDismissTask?.cancel()
+        toastMessage = message
+        toastIsError = isError
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = nil
+        }
     }
 
     func resetTransientState() {
+        paletteQuery = ""
+        paletteSelectedIndex = 0
+        closeActionPanel()
+        toastMessage = nil
         searchQuery = ""
         selectedIndex = 0
         diffAnchorItem = nil
         activeDiff = nil
         activeAITransform = nil
-        isShowingIgnoredApps = false
-        isShowingVaultServer = false
-        isShowingSettings = false
         vaultDraft = nil
         isStitchMode = false
         stitchedItemIDs = []
@@ -72,6 +116,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let launchAtLoginManager = LaunchAtLoginManager()
     private let directPasteManager = DirectPasteManager()
     private let popoverState = PopoverState()
+    private let navigation = NavigationController(initialRoute: .root)
+    private let commandRegistry = CommandRegistry()
+    private let scriptCommandProvider = ScriptCommandProvider()
+    private let captureManager = CaptureManager()
+    private let memoryManager = MemoryManager()
 
     private var statusItem: NSStatusItem?
     private var panel: ClipboardPanel?
@@ -81,19 +130,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var localKeyMonitor: Any?
     private var globalClickMonitor: Any?
-
-    private let panelSize = NSSize(width: 416, height: 550)
+    private var activePresentationMode: LauncherPresentationMode = .centeredPalette
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         clipboardManager.onSecretDetected = { [weak self] text, _, sourceApp in
             self?.secretVaultManager.autoSaveDetectedSecret(from: text, sourceAppName: sourceApp)
         }
-        _ = agentServerManager
+        captureManager.onAssetCaptured = { [weak self] asset in
+            self?.memoryManager.indexCapturedAsset(asset)
+        }
+        captureManager.onAssetUpdated = { [weak self] asset in
+            self?.memoryManager.indexCapturedAsset(asset)
+        }
+        agentServerManager.registerExternalMCPProvider(memoryManager)
+        setupCommandProviders()
         setupStatusItem()
         setupPanel()
         setupGlobalHotKeys()
-        observeQueueBadge()
+        observeStatusBarIndicators()
+        observeNavigationChanges()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -105,6 +161,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: - Setup
 
+    private func setupCommandProviders() {
+        let clipboardProvider = ClipboardCommandProvider(
+            clipboardManager: clipboardManager,
+            onSelectItem: { [weak self] item, redacted in
+                self?.selectAndDismiss(item, redacted: redacted)
+            },
+            onOpenQuickDiff: { [weak self] in
+                self?.openQuickDiff()
+            }
+        )
+
+        let windowProvider = WindowManagerProvider(targetAppProvider: { [weak self] in
+            self?.previousApp
+        })
+
+        let captureProvider = CaptureCommandProvider(
+            captureManager: captureManager,
+            onCaptureArea: { [weak self] in
+                self?.startAreaScreenshotCapture()
+            },
+            onCaptureFullScreen: { [weak self] in
+                self?.startFullScreenCapture()
+            },
+            onToggleGIFRecording: { [weak self] in
+                self?.toggleGIFRecording()
+            },
+            onOpenVisualMemory: { [weak self] in
+                self?.navigation.push(.visualMemory(selectedAssetID: nil))
+            }
+        )
+
+        let memoryProvider = MemoryCommandProvider(
+            memoryManager: memoryManager,
+            onOpenBrainDump: { [weak self] in
+                self?.navigation.push(.brainDump)
+            },
+            onOpenTodos: { [weak self] in
+                self?.navigation.push(.todosInbox)
+            },
+            onOpenVisualMemory: { [weak self] assetID in
+                self?.navigation.push(.visualMemory(selectedAssetID: assetID))
+            }
+        )
+
+        commandRegistry.register(CalculatorProvider())
+        commandRegistry.register(clipboardProvider)
+        commandRegistry.register(captureProvider)
+        commandRegistry.register(memoryProvider)
+        commandRegistry.register(AppLauncherProvider())
+        commandRegistry.register(scriptCommandProvider)
+        commandRegistry.register(windowProvider)
+        commandRegistry.warmUpAll()
+    }
+
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
@@ -115,28 +225,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             image?.isTemplate = true
             button.image = image
             button.imagePosition = .imageLeading
-            button.toolTip = "cl(AI)ppy (⌘⇧V) · Pop Queue (⌘⇧B)"
+            button.toolTip = "cl(AI)ppy · Launcher (⌥Space) · Clipboard (⌘⇧V) · Queue (⌘⇧B)"
             button.action = #selector(statusItemClicked(_:))
             button.target = self
         }
         statusItem = item
     }
 
-    private func observeQueueBadge() {
-        Publishers.CombineLatest(
+    private func observeStatusBarIndicators() {
+        Publishers.CombineLatest4(
             clipboardManager.$isQueueModeEnabled,
-            clipboardManager.$queue
+            clipboardManager.$queue,
+            captureManager.$isRecordingGIF,
+            captureManager.$recordingElapsedSeconds
         )
         .receive(on: RunLoop.main)
-        .sink { [weak self] isQueueMode, queue in
-            self?.updateStatusItemBadge(isQueueMode: isQueueMode, count: queue.count)
+        .sink { [weak self] isQueueMode, queue, isRecordingGIF, elapsed in
+            self?.updateStatusItemBadge(
+                isQueueMode: isQueueMode,
+                count: queue.count,
+                isRecordingGIF: isRecordingGIF,
+                gifElapsed: elapsed
+            )
         }
         .store(in: &cancellables)
     }
 
-    private func updateStatusItemBadge(isQueueMode: Bool, count: Int) {
+    private func observeNavigationChanges() {
+        navigation.$stack
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, let panel = self.panel, panel.isVisible else { return }
+                let desiredMode = self.desiredPresentationMode(for: self.navigation.current)
+                if desiredMode != self.activePresentationMode {
+                    self.activePresentationMode = desiredMode
+                    self.positionPanel(panel, mode: desiredMode)
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func updateStatusItemBadge(
+        isQueueMode: Bool,
+        count: Int,
+        isRecordingGIF: Bool,
+        gifElapsed: TimeInterval
+    ) {
         guard let button = statusItem?.button else { return }
-        if count > 0 {
+        if isRecordingGIF {
+            let secs = Int(gifElapsed)
+            button.title = " ● \(secs)s"
+            button.toolTip = "Recording GIF (\(secs)s) — click or press ⌘⇧G to stop & save"
+        } else if count > 0 {
             button.title = " \(count)"
             button.toolTip = "cl(AI)ppy — \(count) queued (⌘⇧B to paste next)"
         } else if isQueueMode {
@@ -144,22 +284,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.toolTip = "cl(AI)ppy — Queue Mode active (copy items to enqueue)"
         } else {
             button.title = ""
-            button.toolTip = "cl(AI)ppy (⌘⇧V) · Pop Queue (⌘⇧B)"
+            button.toolTip = "cl(AI)ppy · Launcher (⌥Space) · Clipboard (⌘⇧V) · Brain-Dump (⌘⇧T) · GIF (⌘⇧G)"
         }
     }
 
     private func setupPanel() {
-        let panel = ClipboardPanel(contentRect: NSRect(origin: .zero, size: panelSize))
+        let initialSize = LauncherPresentationMode.centeredPalette.size
+        let panel = ClipboardPanel(contentRect: NSRect(origin: .zero, size: initialSize))
         panel.delegate = self
 
-        let rootView = ClipboardPopoverView(
+        let rootView = LauncherShellView(
+            navigation: navigation,
+            registry: commandRegistry,
             clipboardManager: clipboardManager,
+            captureManager: captureManager,
+            memoryManager: memoryManager,
             secretVaultManager: secretVaultManager,
             agentServerManager: agentServerManager,
             biometricAuthManager: biometricAuthManager,
             launchAtLoginManager: launchAtLoginManager,
             directPasteManager: directPasteManager,
             state: popoverState,
+            onExecuteCommandAction: { [weak self] action, item in
+                self?.executeCommandAction(action, for: item)
+            },
+            onCaptureArea: { [weak self] in
+                self?.startAreaScreenshotCapture()
+            },
+            onToggleGIF: { [weak self] in
+                self?.toggleGIFRecording()
+            },
             onSelectItem: { [weak self] item in
                 self?.selectAndDismiss(item, redacted: false)
             },
@@ -193,21 +347,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onClearHistory: { [weak self] in
                 self?.clearHistory()
             },
+            onOpenScriptsFolder: { [weak self] in
+                self?.openScriptsFolder()
+            },
             onQuit: {
                 NSApp.terminate(nil)
             }
         )
 
         let hostingView = NSHostingView(rootView: rootView)
-        hostingView.frame = NSRect(origin: .zero, size: panelSize)
+        hostingView.frame = NSRect(origin: .zero, size: initialSize)
         hostingView.autoresizingMask = [.width, .height]
 
-        let visualEffect = NSVisualEffectView(frame: NSRect(origin: .zero, size: panelSize))
+        let visualEffect = NSVisualEffectView(frame: NSRect(origin: .zero, size: initialSize))
         visualEffect.material = .popover
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
         visualEffect.wantsLayer = true
-        visualEffect.layer?.cornerRadius = 12
+        visualEffect.layer?.cornerRadius = 13
         visualEffect.layer?.masksToBounds = true
         visualEffect.layer?.borderWidth = 0.5
         visualEffect.layer?.borderColor = NSColor.separatorColor.cgColor
@@ -220,14 +377,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func setupGlobalHotKeys() {
         let manager = GlobalHotKeyManager()
 
-        // Cmd+Shift+V: Toggle cl(AI)ppy popover
+        // Cmd+Shift+V: Toggle Clipboard History directly
         manager.register(
             id: 1,
             keyCode: UInt32(kVK_ANSI_V),
             modifiers: UInt32(cmdKey | shiftKey)
         ) { [weak self] in
             Task { @MainActor [weak self] in
-                self?.togglePanel()
+                self?.togglePanel(initialRoute: .clipboardHistory)
             }
         }
 
@@ -242,25 +399,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        // Option+Space: Toggle Unified Command Palette
+        manager.register(
+            id: 3,
+            keyCode: UInt32(kVK_Space),
+            modifiers: UInt32(optionKey)
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.togglePanel(initialRoute: .root)
+            }
+        }
+
+        // Cmd+Shift+T: Voice & Thought Brain-Dump
+        manager.register(
+            id: 4,
+            keyCode: UInt32(kVK_ANSI_T),
+            modifiers: UInt32(cmdKey | shiftKey)
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.togglePanel(initialRoute: .brainDump)
+            }
+        }
+
+        // Cmd+Shift+G: Start / Stop Gifox-style GIF Recording
+        manager.register(
+            id: 5,
+            keyCode: UInt32(kVK_ANSI_G),
+            modifiers: UInt32(cmdKey | shiftKey)
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.toggleGIFRecording()
+            }
+        }
+
         hotKeyManager = manager
     }
 
-    // MARK: - Panel Visibility
+    // MARK: - Panel Visibility & Positioning
 
     @objc private func statusItemClicked(_ sender: Any?) {
-        togglePanel()
+        if captureManager.isRecordingGIF {
+            toggleGIFRecording()
+            return
+        }
+        togglePanel(initialRoute: .clipboardHistory)
     }
 
-    func togglePanel() {
+    func togglePanel(initialRoute: PaletteRoute = .root) {
         guard let panel else { return }
         if panel.isVisible {
-            closePanel()
+            // If already open on a different top-level mode, switch to the requested route instead of dismissing.
+            if navigation.current != initialRoute && (initialRoute == .root || initialRoute == .clipboardHistory) {
+                popoverState.resetTransientState()
+                navigation.reset(to: initialRoute)
+                let mode = desiredPresentationMode(for: initialRoute)
+                activePresentationMode = mode
+                positionPanel(panel, mode: mode)
+                if initialRoute == .root {
+                    commandRegistry.search(query: "")
+                }
+                refocusPanel()
+            } else {
+                closePanel()
+            }
         } else {
-            openPanel()
+            openPanel(initialRoute: initialRoute)
         }
     }
 
-    private func openPanel() {
+    private func openPanel(initialRoute: PaletteRoute) {
         guard let panel else { return }
 
         if let active = NSWorkspace.shared.frontmostApplication,
@@ -272,14 +479,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         launchAtLoginManager.refresh()
         directPasteManager.refreshPermission()
 
-        // Clear stale app filter if no clips remain from that app.
         if let appFilter = popoverState.selectedAppFilter,
            !clipboardManager.sourceAppNames.contains(appFilter) {
             popoverState.selectedAppFilter = nil
         }
-        popoverState.resetTransientState()
 
-        positionPanel(panel)
+        popoverState.resetTransientState()
+        navigation.reset(to: initialRoute)
+
+        if initialRoute == .root {
+            commandRegistry.search(query: "")
+        }
+
+        let mode = desiredPresentationMode(for: initialRoute)
+        activePresentationMode = mode
+        positionPanel(panel, mode: mode)
+
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
 
@@ -288,6 +503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func closePanel() {
         removeEventMonitors()
+        popoverState.closeActionPanel()
         panel?.orderOut(nil)
     }
 
@@ -297,36 +513,184 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.makeKeyAndOrderFront(nil)
     }
 
-    private func positionPanel(_ panel: NSPanel) {
+    private func desiredPresentationMode(for route: PaletteRoute) -> LauncherPresentationMode {
+        switch route {
+        case .root, .visualMemory, .brainDump, .todosInbox:
+            return .centeredPalette
+        default:
+            if navigation.stack.first == .root || popoverState.centerClipboardPopover {
+                return .centeredPalette
+            }
+            return .menuBarPopover
+        }
+    }
+
+    private func positionPanel(_ panel: NSPanel, mode: LauncherPresentationMode) {
+        let size = mode.size
         let padding: CGFloat = 6
 
-        if let button = statusItem?.button,
+        if mode == .menuBarPopover,
+           let button = statusItem?.button,
            let buttonWindow = button.window {
             let buttonRect = button.convert(button.bounds, to: nil)
             let screenRect = buttonWindow.convertToScreen(buttonRect)
             let screen = buttonWindow.screen ?? NSScreen.main
 
-            var originX = screenRect.midX - panelSize.width / 2
-            var originY = screenRect.minY - panelSize.height - padding
+            var originX = screenRect.midX - size.width / 2
+            var originY = screenRect.minY - size.height - padding
 
             if let visible = screen?.visibleFrame {
-                originX = max(visible.minX + padding, min(originX, visible.maxX - panelSize.width - padding))
-                originY = max(visible.minY + padding, min(originY, visible.maxY - panelSize.height - padding))
+                originX = max(visible.minX + padding, min(originX, visible.maxX - size.width - padding))
+                originY = max(visible.minY + padding, min(originY, visible.maxY - size.height - padding))
             }
 
-            panel.setFrame(NSRect(x: originX, y: originY, width: panelSize.width, height: panelSize.height), display: true)
+            panel.setFrame(NSRect(x: originX, y: originY, width: size.width, height: size.height), display: true)
             return
         }
 
-        if let screen = NSScreen.main {
+        let screen = screenWithMouse() ?? NSScreen.main
+        if let screen {
             let visible = screen.visibleFrame
-            let originX = visible.midX - panelSize.width / 2
-            let originY = visible.maxY - panelSize.height - 40
-            panel.setFrame(NSRect(x: originX, y: originY, width: panelSize.width, height: panelSize.height), display: true)
+            let originX = visible.midX - size.width / 2
+            // Spotlight / Raycast upper-third placement
+            let originY = visible.maxY - size.height - max(80, visible.height * 0.16)
+            let clampedY = max(visible.minY + padding, min(originY, visible.maxY - size.height - padding))
+            panel.setFrame(NSRect(x: originX, y: clampedY, width: size.width, height: size.height), display: true)
         }
     }
 
-    // MARK: - Actions
+    private func screenWithMouse() -> NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(mouse) }
+    }
+
+    // MARK: - Command Execution
+
+    private func executeCommandAction(_ action: CommandAction, for item: CommandItem) {
+        commandRegistry.recordExecution(of: item)
+        popoverState.closeActionPanel()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await action.perform()
+            self.handleCommandResult(result)
+        }
+    }
+
+    private func handleCommandResult(_ result: CommandExecutionResult) {
+        switch result {
+        case .dismiss:
+            closePanel()
+
+        case .keepOpen(let toast):
+            if let toast, !toast.isEmpty {
+                popoverState.showToast(toast, isError: false)
+            }
+            commandRegistry.search(query: popoverState.paletteQuery)
+
+        case .navigate(let route):
+            navigation.push(route)
+            popoverState.focusTrigger = UUID()
+
+        case .copyAndPaste(let text):
+            copyRawTextAndDismiss(text)
+
+        case .copyOnly(let text, let toast):
+            clipboardManager.copyRawText(text)
+            popoverState.showToast(toast ?? "Copied to clipboard", isError: false)
+
+        case .error(let message):
+            popoverState.showToast(message, isError: true)
+        }
+    }
+
+    private func openScriptsFolder() {
+        let dir = scriptCommandProvider.scriptsDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+        closePanel()
+    }
+
+    // MARK: - Capture & Visual Memory Flows
+
+    private func startAreaScreenshotCapture() {
+        let sourceApp = previousApp?.localizedName ?? NSWorkspace.shared.frontmostApplication?.localizedName
+        closePanel()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let asset = try await self.captureManager.captureInteractiveArea(sourceAppName: sourceApp)
+                self.copyCapturedAssetToClipboard(asset)
+                self.openPanel(initialRoute: .visualMemory(selectedAssetID: asset.id))
+            } catch CaptureError.cancelled {
+                // User pressed Esc
+            } catch {
+                self.openPanel(initialRoute: .root)
+                self.popoverState.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    private func startFullScreenCapture() {
+        let sourceApp = previousApp?.localizedName ?? NSWorkspace.shared.frontmostApplication?.localizedName
+        closePanel()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            do {
+                let asset = try await self.captureManager.captureFullDisplay(sourceAppName: sourceApp)
+                self.copyCapturedAssetToClipboard(asset)
+                self.openPanel(initialRoute: .visualMemory(selectedAssetID: asset.id))
+            } catch {
+                self.openPanel(initialRoute: .root)
+                self.popoverState.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    private func toggleGIFRecording() {
+        if captureManager.isRecordingGIF {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let asset = try await self.captureManager.stopGIFRecording()
+                    self.copyCapturedAssetToClipboard(asset)
+                    self.openPanel(initialRoute: .visualMemory(selectedAssetID: asset.id))
+                } catch {
+                    self.openPanel(initialRoute: .root)
+                    self.popoverState.showToast(error.localizedDescription, isError: true)
+                }
+            }
+            return
+        }
+
+        let sourceApp = previousApp?.localizedName ?? NSWorkspace.shared.frontmostApplication?.localizedName
+        closePanel()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.captureManager.startInteractiveGIFRecording(sourceAppName: sourceApp)
+            } catch CaptureError.cancelled {
+                // User cancelled region drag
+            } catch {
+                self.openPanel(initialRoute: .root)
+                self.popoverState.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    private func copyCapturedAssetToClipboard(_ asset: CapturedAsset) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let url = URL(fileURLWithPath: asset.filePath)
+        if asset.kind == .screenshot, let img = NSImage(contentsOf: url) {
+            pb.writeObjects([img, url as NSURL])
+        } else {
+            pb.writeObjects([url as NSURL])
+        }
+    }
+
+    // MARK: - Clipboard Actions
 
     private func selectAndDismiss(_ item: ClipboardItem, redacted: Bool) {
         let targetApp = previousApp
@@ -371,7 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         guard clipboardManager.popNextFromQueue() != nil else {
             if !triggeredFromPanel {
-                openPanel()
+                openPanel(initialRoute: .clipboardHistory)
             }
             return
         }
@@ -392,7 +756,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func openQuickDiff() {
         let items = currentFilteredItems()
-        if items.indices.contains(popoverState.selectedIndex),
+        if navigation.current == .clipboardHistory,
+           items.indices.contains(popoverState.selectedIndex),
            items[popoverState.selectedIndex].content.textValue != nil {
             let selected = items[popoverState.selectedIndex]
             let otherText = items.enumerated().first { idx, candidate in
@@ -404,6 +769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     ? DiffPair(older: otherText, newer: selected)
                     : DiffPair(older: selected, newer: otherText)
                 popoverState.diffAnchorItem = nil
+                navigation.push(.diff)
                 return
             }
         }
@@ -411,6 +777,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let latest = clipboardManager.latestTwoTextItems() {
             popoverState.activeDiff = DiffPair(older: latest.older, newer: latest.newer)
             popoverState.diffAnchorItem = nil
+            navigation.push(.diff)
+        } else {
+            popoverState.showToast("Need at least two text clips to diff", isError: true)
         }
     }
 
@@ -486,25 +855,192 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func handleLocalKeyEvent(_ event: NSEvent) -> NSEvent? {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-        // Escape: step back through overlays / stitch / diff anchor / search / app filter -> close panel.
+        // Cmd+Q works anywhere
+        if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "q" {
+            NSApp.terminate(nil)
+            return nil
+        }
+
+        switch navigation.current {
+        case .root:
+            return handleRootPaletteKeyEvent(event, modifiers: modifiers)
+
+        case .clipboardHistory:
+            return handleClipboardKeyEvent(event, modifiers: modifiers)
+
+        default:
+            if event.keyCode == UInt16(kVK_Escape) {
+                popOrCloseSubRoute()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func popOrCloseSubRoute() {
+        switch navigation.current {
+        case .diff:
+            popoverState.activeDiff = nil
+        case .aiTransform:
+            popoverState.activeAITransform = nil
+        case .vault:
+            popoverState.vaultDraft = nil
+        default:
+            break
+        }
+
+        if navigation.pop() {
+            popoverState.focusTrigger = UUID()
+        } else {
+            closePanel()
+        }
+    }
+
+    // MARK: - Root Command Palette Keyboard Handling
+
+    private func handleRootPaletteKeyEvent(
+        _ event: NSEvent,
+        modifiers: NSEvent.ModifierFlags
+    ) -> NSEvent? {
+        let items = commandRegistry.flatItems
+
+        // Cmd+K toggles Action Panel for the currently selected item
+        if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "k" {
+            if items.indices.contains(popoverState.paletteSelectedIndex) {
+                popoverState.toggleActionPanel()
+                if !popoverState.isActionPanelOpen {
+                    popoverState.focusTrigger = UUID()
+                }
+            }
+            return nil
+        }
+
+        // If Action Panel is open, route Escape / Arrows / Enter to it
+        if popoverState.isActionPanelOpen {
+            if event.keyCode == UInt16(kVK_Escape) {
+                popoverState.closeActionPanel()
+                popoverState.focusTrigger = UUID()
+                return nil
+            }
+
+            guard items.indices.contains(popoverState.paletteSelectedIndex) else {
+                popoverState.closeActionPanel()
+                return nil
+            }
+            let selectedItem = items[popoverState.paletteSelectedIndex]
+            let actions = filteredActions(for: selectedItem)
+
+            if event.keyCode == UInt16(kVK_DownArrow) {
+                if !actions.isEmpty {
+                    popoverState.actionPanelSelectedIndex = min(
+                        popoverState.actionPanelSelectedIndex + 1,
+                        actions.count - 1
+                    )
+                }
+                return nil
+            }
+
+            if event.keyCode == UInt16(kVK_UpArrow) {
+                if !actions.isEmpty {
+                    popoverState.actionPanelSelectedIndex = max(
+                        popoverState.actionPanelSelectedIndex - 1,
+                        0
+                    )
+                }
+                return nil
+            }
+
+            if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
+                if actions.indices.contains(popoverState.actionPanelSelectedIndex) {
+                    executeCommandAction(actions[popoverState.actionPanelSelectedIndex], for: selectedItem)
+                }
+                return nil
+            }
+
+            return event
+        }
+
+        // Escape: clear search -> close panel
         if event.keyCode == UInt16(kVK_Escape) {
-            if popoverState.activeDiff != nil {
-                popoverState.activeDiff = nil
-                popoverState.focusTrigger = UUID()
-            } else if popoverState.activeAITransform != nil {
-                popoverState.activeAITransform = nil
-                popoverState.focusTrigger = UUID()
-            } else if popoverState.isShowingIgnoredApps {
-                popoverState.isShowingIgnoredApps = false
-                popoverState.focusTrigger = UUID()
-            } else if popoverState.isShowingVaultServer {
-                popoverState.isShowingVaultServer = false
-                popoverState.vaultDraft = nil
-                popoverState.focusTrigger = UUID()
-            } else if popoverState.isShowingSettings {
-                popoverState.isShowingSettings = false
-                popoverState.focusTrigger = UUID()
-            } else if popoverState.isStitchMode {
+            if !popoverState.paletteQuery.isEmpty {
+                popoverState.paletteQuery = ""
+                popoverState.paletteSelectedIndex = 0
+            } else {
+                closePanel()
+            }
+            return nil
+        }
+
+        if event.keyCode == UInt16(kVK_DownArrow) {
+            if !items.isEmpty {
+                popoverState.paletteSelectedIndex = min(popoverState.paletteSelectedIndex + 1, items.count - 1)
+                popoverState.keyboardScrollTrigger = UUID()
+            }
+            return nil
+        }
+
+        if event.keyCode == UInt16(kVK_UpArrow) {
+            if !items.isEmpty {
+                popoverState.paletteSelectedIndex = max(popoverState.paletteSelectedIndex - 1, 0)
+                popoverState.keyboardScrollTrigger = UUID()
+            }
+            return nil
+        }
+
+        if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
+            if items.indices.contains(popoverState.paletteSelectedIndex) {
+                let item = items[popoverState.paletteSelectedIndex]
+                if modifiers == .option, let firstSecondary = item.secondaryActions.first {
+                    executeCommandAction(firstSecondary, for: item)
+                } else {
+                    executeCommandAction(item.primaryAction, for: item)
+                }
+            }
+            return nil
+        }
+
+        if modifiers == .command {
+            if let chars = event.charactersIgnoringModifiers,
+               let digit = Int(chars),
+               (1...9).contains(digit) {
+                let idx = digit - 1
+                if items.indices.contains(idx) {
+                    let item = items[idx]
+                    executeCommandAction(item.primaryAction, for: item)
+                }
+                return nil
+            }
+
+            if event.charactersIgnoringModifiers == "," {
+                navigation.push(.settings)
+                return nil
+            }
+        }
+
+        return event
+    }
+
+    private func filteredActions(for item: CommandItem) -> [CommandAction] {
+        let trimmed = popoverState.actionPanelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return item.allActions }
+        return item.allActions.filter { action in
+            FuzzyMatcher.bestScore(
+                query: trimmed,
+                title: action.title,
+                subtitle: action.subtitle
+            ) != nil
+        }
+    }
+
+    // MARK: - Clipboard History Keyboard Handling
+
+    private func handleClipboardKeyEvent(
+        _ event: NSEvent,
+        modifiers: NSEvent.ModifierFlags
+    ) -> NSEvent? {
+        // Escape: step back through stitch / diff anchor / search / app filter / route stack -> close panel.
+        if event.keyCode == UInt16(kVK_Escape) {
+            if popoverState.isStitchMode {
                 popoverState.isStitchMode = false
                 popoverState.stitchedItemIDs = []
             } else if popoverState.diffAnchorItem != nil {
@@ -515,24 +1051,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else if popoverState.selectedAppFilter != nil {
                 popoverState.selectedAppFilter = nil
                 popoverState.selectedIndex = 0
+            } else if navigation.pop() {
+                popoverState.focusTrigger = UUID()
             } else {
                 closePanel()
             }
             return nil
         }
 
-        // While viewing an overlay (Diff, On-Device AI, Ignored Apps), allow Cmd+Q and normal editing.
-        if popoverState.isShowingOverlayView {
-            if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "q" {
-                NSApp.terminate(nil)
-                return nil
-            }
-            return event
-        }
-
         let items = currentFilteredItems()
 
-        // Arrow navigation (triggers programmatic scroll only for keyboard movement)
         if event.keyCode == UInt16(kVK_DownArrow) {
             if !items.isEmpty {
                 popoverState.selectedIndex = min(popoverState.selectedIndex + 1, items.count - 1)
@@ -549,7 +1077,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return nil
         }
 
-        // Return / Option+Return
         if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
             if popoverState.isStitchMode {
                 if popoverState.stitchedItemIDs.count >= 2 {
@@ -577,9 +1104,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return nil
         }
 
-        // Command shortcuts
+        // Cmd+Shift+Delete: clear clipboard history (reassigned from Cmd+K so Cmd+K stays Actions)
+        if modifiers == [.command, .shift], event.keyCode == UInt16(kVK_Delete) {
+            if !clipboardManager.history.isEmpty {
+                clearHistory()
+            }
+            return nil
+        }
+
         if modifiers == .command {
-            // Cmd+1 through Cmd+9: quick copy/paste item 1..9
             if let chars = event.charactersIgnoringModifiers,
                let digit = Int(chars),
                (1...9).contains(digit) {
@@ -594,19 +1127,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return nil
             }
 
-            // Cmd+D: instant diff
             if event.charactersIgnoringModifiers?.lowercased() == "d" {
                 openQuickDiff()
                 return nil
             }
 
-            // Cmd+B: toggle Copy-Queue mode
             if event.charactersIgnoringModifiers?.lowercased() == "b" {
                 clipboardManager.toggleQueueMode()
                 return nil
             }
 
-            // Cmd+S: toggle Stitch mode
             if event.charactersIgnoringModifiers?.lowercased() == "s" {
                 popoverState.isStitchMode.toggle()
                 if !popoverState.isStitchMode {
@@ -615,7 +1145,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return nil
             }
 
-            // Cmd+Delete: remove highlighted item
             if event.keyCode == UInt16(kVK_Delete) {
                 if items.indices.contains(popoverState.selectedIndex) {
                     deleteItem(items[popoverState.selectedIndex])
@@ -623,23 +1152,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return nil
             }
 
-            // Cmd+K: clear history
-            if event.charactersIgnoringModifiers?.lowercased() == "k" {
-                if !clipboardManager.history.isEmpty {
-                    clearHistory()
-                }
-                return nil
-            }
-
-            // Cmd+,: open Settings
             if event.charactersIgnoringModifiers == "," {
-                popoverState.isShowingSettings = true
-                return nil
-            }
-
-            // Cmd+Q: quit app
-            if event.charactersIgnoringModifiers?.lowercased() == "q" {
-                NSApp.terminate(nil)
+                navigation.push(.settings)
                 return nil
             }
         }

@@ -92,6 +92,14 @@ ${ICON_PLIST_ENTRY}
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>cl(AI)ppy uses your microphone locally for push-to-talk voice brain-dumps and reminder extraction.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>cl(AI)ppy transcribes voice brain-dumps on-device to organize thoughts and extract todos.</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>cl(AI)ppy can optionally export your accepted todos to Apple Reminders when you click Send to Reminders.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>cl(AI)ppy can optionally export your accepted todos to Apple Reminders when you click Send to Reminders.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>
