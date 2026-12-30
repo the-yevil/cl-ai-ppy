@@ -1,4 +1,5 @@
 import Foundation
+import LauncherCore
 @preconcurrency import Network
 import Security
 
@@ -76,6 +77,10 @@ public final class AgentServerManager: ObservableObject {
 
     public var baseURLString: String {
         "http://127.0.0.1:\(port)"
+    }
+
+    public func registerExternalMCPProvider(_ provider: any ExternalMCPToolProvider) {
+        router.registerExternalMCPProvider(provider)
     }
 
     public func setEnabled(_ enabled: Bool) {

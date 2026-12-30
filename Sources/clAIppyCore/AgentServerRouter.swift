@@ -1,4 +1,5 @@
 import Foundation
+import LauncherCore
 
 public struct HTTPRequest: Sendable {
     public let method: String
@@ -117,15 +118,22 @@ public final class AgentServerRouter {
     private let clipboardManager: ClipboardManager
     private let secretVault: SecretVaultManager
     private let tokenProvider: @MainActor () -> String
+    private var externalMCPProviders: [any ExternalMCPToolProvider] = []
 
     public init(
         clipboardManager: ClipboardManager,
         secretVault: SecretVaultManager,
-        tokenProvider: @escaping @MainActor () -> String
+        tokenProvider: @escaping @MainActor () -> String,
+        externalMCPProviders: [any ExternalMCPToolProvider] = []
     ) {
         self.clipboardManager = clipboardManager
         self.secretVault = secretVault
         self.tokenProvider = tokenProvider
+        self.externalMCPProviders = externalMCPProviders
+    }
+
+    public func registerExternalMCPProvider(_ provider: any ExternalMCPToolProvider) {
+        externalMCPProviders.append(provider)
     }
 
     public func handle(_ request: HTTPRequest) -> HTTPResponse {
@@ -433,10 +441,11 @@ public final class AgentServerRouter {
             return .json(["jsonrpc": "2.0", "id": responseID, "result": [:]])
 
         case "tools/list":
+            let allTools = Self.mcpToolDefinitions + externalMCPProviders.flatMap(\.mcpToolDefinitions)
             return .json([
                 "jsonrpc": "2.0",
                 "id": responseID,
-                "result": ["tools": Self.mcpToolDefinitions]
+                "result": ["tools": allTools]
             ])
 
         case "tools/call":
@@ -575,6 +584,11 @@ public final class AgentServerRouter {
             }
 
         default:
+            for provider in externalMCPProviders {
+                if let result = provider.handleMCPTool(name: name, arguments: arguments) {
+                    return result
+                }
+            }
             return textResult("Unknown tool: \(name)", isError: true)
         }
     }
