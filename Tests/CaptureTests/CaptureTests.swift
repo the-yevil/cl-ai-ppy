@@ -1,0 +1,140 @@
+import CaptureKit
+import CoreGraphics
+import Foundation
+import ImageIO
+import LauncherCore
+import Testing
+
+private func makeSolidImage(width: Int, height: Int, red: CGFloat, green: CGFloat, blue: CGFloat) -> CGImage {
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    ctx.setFillColor(red: red, green: green, blue: blue, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx.makeImage()!
+}
+
+private final class StubOCR: OCRRecognizing, Sendable {
+    let text: String
+    init(_ text: String) { self.text = text }
+    func recognizeText(in cgImage: CGImage) async -> String { text }
+}
+
+@Suite("CaptureKit")
+@MainActor
+struct CaptureTests {
+    @Test("GIFEncoder writes a valid multi-frame animated GIF and scales large frames")
+    func gifEncoderWritesAnimatedGIF() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gif-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let frames = [
+            GIFFrame(image: makeSolidImage(width: 400, height: 200, red: 1, green: 0, blue: 0), delaySeconds: 0.1),
+            GIFFrame(image: makeSolidImage(width: 400, height: 200, red: 0, green: 1, blue: 0), delaySeconds: 0.1),
+            GIFFrame(image: makeSolidImage(width: 400, height: 200, red: 0, green: 0, blue: 1), delaySeconds: 0.1),
+        ]
+
+        let outputURL = tempDir.appendingPathComponent("demo.gif")
+        let dims = try GIFEncoder.encode(frames: frames, to: outputURL, maxDimension: 200, loopCount: 0)
+
+        #expect(dims.width == 200)
+        #expect(dims.height == 100)
+
+        let data = try Data(contentsOf: outputURL)
+        #expect(String(data: data.prefix(6), encoding: .ascii)?.hasPrefix("GIF8") == true)
+
+        let source = try #require(CGImageSourceCreateWithURL(outputURL as CFURL, nil))
+        #expect(CGImageSourceGetCount(source) == 3)
+    }
+
+    @Test("VisionOCRService auto-suggests semantic tags and default labels")
+    func ocrTaggingAndLabelSuggestion() {
+        let ocr = """
+        Fatal error: Unexpectedly found nil while unwrapping
+        func fetchUser() async -> String
+        https://localhost:41923/v1/health
+        """
+        let tags = VisionOCRService.autoSuggestTags(from: ocr, sourceAppName: "Xcode")
+        #expect(tags.contains("xcode"))
+        #expect(tags.contains("error"))
+        #expect(tags.contains("code"))
+        #expect(tags.contains("url"))
+
+        let label = VisionOCRService.suggestDefaultLabel(from: ocr, sourceAppName: "Xcode", kind: .screenshot)
+        #expect(label.contains("Fatal error"))
+    }
+
+    @Test("CaptureManager persists, updates labels/tags, and removes captured assets")
+    func captureManagerPersistenceAndTagging() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("capture-mgr-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pngURL = tempDir.appendingPathComponent("sample.png")
+        try GIFEncoder.writePNG(makeSolidImage(width: 64, height: 64, red: 0.2, green: 0.4, blue: 0.9), to: pngURL)
+
+        let manager = CaptureManager(capturesDirectory: tempDir, ocrService: StubOCR("Pricing Table Q4"))
+        var capturedCallbackCount = 0
+        var updatedCallbackCount = 0
+        manager.onAssetCaptured = { _ in capturedCallbackCount += 1 }
+        manager.onAssetUpdated = { _ in updatedCallbackCount += 1 }
+
+        let asset = CapturedAsset(
+            kind: .screenshot,
+            filePath: pngURL.path,
+            label: "Pricing Table Q4",
+            tags: ["finance"],
+            ocrText: "Pricing Table Q4",
+            sourceAppName: "Safari",
+            pixelWidth: 64,
+            pixelHeight: 64
+        )
+        manager.insertAsset(asset)
+        #expect(capturedCallbackCount == 1)
+        #expect(manager.assets.count == 1)
+
+        manager.updateAsset(id: asset.id, label: "Q4 Enterprise Pricing", tags: ["pricing", "sales"])
+        #expect(updatedCallbackCount == 1)
+        #expect(manager.assets.first?.label == "Q4 Enterprise Pricing")
+        #expect(manager.assets.first?.tags == ["pricing", "sales"])
+
+        // Reload from disk to confirm metadata persistence
+        let reloaded = CaptureManager(capturesDirectory: tempDir, ocrService: StubOCR(""))
+        #expect(reloaded.assets.count == 1)
+        #expect(reloaded.assets.first?.label == "Q4 Enterprise Pricing")
+
+        reloaded.deleteAsset(reloaded.assets[0])
+        #expect(reloaded.assets.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: pngURL.path))
+    }
+
+    @Test("CaptureCommandProvider exposes screenshot and GIF actions")
+    func captureCommandProviderSearch() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("capture-provider-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let manager = CaptureManager(capturesDirectory: tempDir, ocrService: StubOCR(""))
+        let provider = CaptureCommandProvider(
+            captureManager: manager,
+            onCaptureArea: {},
+            onCaptureFullScreen: {},
+            onToggleGIFRecording: {},
+            onOpenVisualMemory: {}
+        )
+
+        let gifMatches = await provider.results(for: "gifox")
+        #expect(gifMatches.contains { $0.id == "capture.gif" })
+
+        let shotMatches = await provider.results(for: "screenshot")
+        #expect(shotMatches.contains { $0.id == "capture.area" })
+    }
+}
