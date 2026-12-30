@@ -9,7 +9,7 @@ enum LauncherPresentationMode: Equatable {
         case .centeredPalette:
             return NSSize(width: 680, height: 468)
         case .menuBarPopover:
-            return NSSize(width: 416, height: 550)
+            return NSSize(width: 432, height: 576)
         }
     }
 }

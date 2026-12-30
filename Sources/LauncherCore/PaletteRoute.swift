@@ -3,6 +3,7 @@ import Foundation
 /// Typed navigation destinations inside the unified cl(AI)ppy launcher panel.
 public enum PaletteRoute: Equatable, Sendable {
     case root
+    case menuBarHub
     case clipboardHistory
     case visualMemory(selectedAssetID: UUID?)
     case brainDump

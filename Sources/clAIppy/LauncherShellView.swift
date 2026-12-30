@@ -18,6 +18,7 @@ struct LauncherShellView: View {
     @ObservedObject var state: PopoverState
 
     let onExecuteCommandAction: (CommandAction, CommandItem) -> Void
+    let onOpenLauncherWithQuery: (String) -> Void
     let onCaptureArea: () -> Void
     let onToggleGIF: () -> Void
     let onSelectItem: (ClipboardItem) -> Void
@@ -49,6 +50,23 @@ struct LauncherShellView: View {
                     onOpenSettings: {
                         navigation.push(.settings)
                     }
+                )
+
+            case .menuBarHub:
+                MenuBarHubView(
+                    clipboardManager: clipboardManager,
+                    captureManager: captureManager,
+                    memoryManager: memoryManager,
+                    agentServerManager: agentServerManager,
+                    onOpenLauncher: onOpenLauncherWithQuery,
+                    onOpenRoute: { route in
+                        navigation.push(route)
+                        state.focusTrigger = UUID()
+                    },
+                    onCaptureArea: onCaptureArea,
+                    onToggleGIF: onToggleGIF,
+                    onSelectClip: onSelectItem,
+                    onQuit: onQuit
                 )
 
             case .clipboardHistory:

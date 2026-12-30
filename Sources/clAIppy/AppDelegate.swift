@@ -362,6 +362,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onExecuteCommandAction: { [weak self] action, item in
                 self?.executeCommandAction(action, for: item)
             },
+            onOpenLauncherWithQuery: { [weak self] initialQuery in
+                self?.openLauncherFromHub(initialQuery: initialQuery)
+            },
             onCaptureArea: { [weak self] in
                 self?.startAreaScreenshotCapture()
             },
@@ -498,14 +501,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             toggleGIFRecording()
             return
         }
-        togglePanel(initialRoute: .clipboardHistory)
+        togglePanel(initialRoute: .menuBarHub)
+    }
+
+    private func openLauncherFromHub(initialQuery: String) {
+        popoverState.paletteQuery = initialQuery
+        popoverState.paletteSelectedIndex = 0
+        navigation.reset(to: .root)
+        commandRegistry.search(query: initialQuery)
+        if let panel {
+            activePresentationMode = .centeredPalette
+            positionPanel(panel, mode: .centeredPalette)
+            refocusPanel()
+        }
+        popoverState.focusTrigger = UUID()
     }
 
     func togglePanel(initialRoute: PaletteRoute = .root) {
         guard let panel else { return }
         if panel.isVisible {
             // If already open on a different top-level mode, switch to the requested route instead of dismissing.
-            if navigation.current != initialRoute && (initialRoute == .root || initialRoute == .clipboardHistory) {
+            if navigation.current != initialRoute
+                && (initialRoute == .root || initialRoute == .clipboardHistory || initialRoute == .menuBarHub)
+            {
                 popoverState.resetTransientState()
                 navigation.reset(to: initialRoute)
                 let mode = desiredPresentationMode(for: initialRoute)
@@ -575,6 +593,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch route {
         case .root, .visualMemory, .brainDump, .todosInbox:
             return .centeredPalette
+        case .menuBarHub:
+            return .menuBarPopover
         default:
             if navigation.stack.first == .root || popoverState.centerClipboardPopover {
                 return .centeredPalette
@@ -952,6 +972,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         case .clipboardHistory:
             return handleClipboardKeyEvent(event, modifiers: modifiers)
+
+        case .menuBarHub:
+            if event.keyCode == UInt16(kVK_Escape) {
+                closePanel()
+                return nil
+            }
+            if modifiers == .command, event.charactersIgnoringModifiers == "," {
+                navigation.push(.settings)
+                return nil
+            }
+            return event
 
         default:
             if event.keyCode == UInt16(kVK_Escape) {
