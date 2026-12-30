@@ -9,5 +9,7 @@ if args.contains("--mcp") {
     let code = SecretCLI.run(arguments: Array(args.dropFirst()))
     exit(code)
 } else {
-    ClAIppyApp.main()
+    MainActor.assumeIsolated {
+        ClAIppyApp.main()
+    }
 }
