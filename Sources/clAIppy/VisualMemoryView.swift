@@ -196,8 +196,8 @@ struct VisualMemoryView: View {
     private func assetDetail(_ asset: CapturedAsset) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                // Preview
-                if let nsImage = NSImage(contentsOfFile: asset.filePath) {
+                // Preview (downsampled & cached — avoids decoding full Retina/GIF bitmaps on every re-render)
+                if let nsImage = CaptureImageCache.shared.image(forPath: asset.filePath, maxPixelSize: 900) {
                     Image(nsImage: nsImage)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
@@ -336,7 +336,7 @@ struct VisualMemoryView: View {
 
     @ViewBuilder
     private func thumbnailView(for asset: CapturedAsset) -> some View {
-        if let img = NSImage(contentsOfFile: asset.filePath) {
+        if let img = CaptureImageCache.shared.image(forPath: asset.filePath, maxPixelSize: 160) {
             Image(nsImage: img)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
@@ -374,5 +374,32 @@ struct VisualMemoryView: View {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             savedBanner = nil
         }
+    }
+}
+
+/// Memory-bounded, ImageIO-downsampled thumbnail cache to keep Visual Memory GPU texture usage minimal.
+@MainActor
+private final class CaptureImageCache {
+    static let shared = CaptureImageCache()
+    private let cache = NSCache<NSString, NSImage>()
+
+    private init() {
+        cache.countLimit = 80
+        cache.totalCostLimit = 32 * 1024 * 1024 // 32 MB cap
+    }
+
+    func image(forPath path: String, maxPixelSize: CGFloat) -> NSImage? {
+        let key = "\(Int(maxPixelSize)):\(path)" as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let url = URL(fileURLWithPath: path)
+        guard let cgThumb = GIFEncoder.downsampleThumbnail(at: url, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        let nsImage = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+        let cost = cgThumb.bytesPerRow * cgThumb.height
+        cache.setObject(nsImage, forKey: key, cost: cost)
+        return nsImage
     }
 }

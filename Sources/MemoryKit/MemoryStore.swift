@@ -63,6 +63,8 @@ public final class MemoryStore: @unchecked Sendable {
         let schemaSQL = """
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
+        PRAGMA cache_size = -4000;
+        PRAGMA temp_store = MEMORY;
 
         CREATE TABLE IF NOT EXISTS memory_documents (
             id TEXT PRIMARY KEY,
@@ -75,6 +77,11 @@ public final class MemoryStore: @unchecked Sendable {
             embedding BLOB,
             created_at REAL NOT NULL
         );
+
+        CREATE INDEX IF NOT EXISTS idx_memory_kind_created
+            ON memory_documents (kind, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_memory_created
+            ON memory_documents (created_at DESC);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
             doc_id UNINDEXED,
@@ -290,9 +297,14 @@ public final class MemoryStore: @unchecked Sendable {
             if !queryVector.isEmpty,
                let blobPtr = sqlite3_column_blob(stmt, 8) {
                 let blobLen = Int(sqlite3_column_bytes(stmt, 8))
-                let data = Data(bytes: blobPtr, count: blobLen)
-                let docVec = LocalEmbeddingService.decodeVector(data)
-                semantic = max(0, LocalEmbeddingService.cosineSimilarity(queryVector, docVec))
+                semantic = max(
+                    0,
+                    LocalEmbeddingService.cosineSimilarity(
+                        query: queryVector,
+                        rawBytes: blobPtr,
+                        byteCount: blobLen
+                    )
+                )
             }
 
             let combined = lexical * 0.65 + semantic * 0.55

@@ -235,7 +235,11 @@ public final class MemoryManager: ObservableObject {
             let existingTokens = normalizedTokenSet(existing.title)
             let overlap = candidateTokens.intersection(existingTokens).count
             let union = candidateTokens.union(existingTokens).count
-            if union > 0 && Double(overlap) / Double(union) >= 0.8 {
+            let minSize = min(candidateTokens.count, existingTokens.count)
+            if union > 0 && Double(overlap) / Double(union) >= 0.72 {
+                return true
+            }
+            if minSize >= 2 && overlap == minSize {
                 return true
             }
         }
@@ -278,14 +282,26 @@ public final class MemoryCommandProvider: CommandProvider, @unchecked Sendable {
     }
 
     public func results(for query: String) async -> [CommandItem] {
-        await MainActor.run {
-            buildResults(for: query)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Execute SQLite FTS5 + SIMD vector search off MainActor so typing never drops a frame.
+        let storeRef = await MainActor.run { memoryManager.store }
+        let semanticHits: [MemorySearchHit]
+        if trimmed.count >= 2 {
+            semanticHits = await Task.detached(priority: .userInitiated) {
+                storeRef.searchDocuments(query: trimmed, limit: 6)
+            }.value
+        } else {
+            semanticHits = []
+        }
+
+        return await MainActor.run {
+            buildResults(for: trimmed, semanticHits: semanticHits)
         }
     }
 
     @MainActor
-    private func buildResults(for query: String) -> [CommandItem] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func buildResults(for trimmed: String, semanticHits: [MemorySearchHit]) -> [CommandItem] {
         var items: [CommandItem] = []
 
         let brainDumpHandler = onOpenBrainDump
@@ -414,11 +430,9 @@ public final class MemoryCommandProvider: CommandProvider, @unchecked Sendable {
             )
         }
 
-        // 2. Inline Semantic Search across Visual Memory & Thoughts when query has >= 2 chars
-        if trimmed.count >= 2 {
-            let hits = memoryManager.search(query: trimmed, limit: 5)
-            for (idx, hit) in hits.enumerated() {
-                // Avoid duplicating clipboard items already surfaced by ClipboardCommandProvider
+        // 2. Inline Semantic Search across Visual Memory & Thoughts (computed off MainActor)
+        if !semanticHits.isEmpty {
+            for (idx, hit) in semanticHits.prefix(5).enumerated() {
                 if hit.document.kind == .clipboard { continue }
                 items.append(makeMemoryHitItem(hit: hit, rank: idx))
             }

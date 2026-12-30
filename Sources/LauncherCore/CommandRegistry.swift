@@ -66,7 +66,12 @@ public final class CommandRegistry: ObservableObject {
         activeSearchTask?.cancel()
         isSearching = true
 
+        let shouldDebounce = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         activeSearchTask = Task { [weak self] in
+            if shouldDebounce {
+                try? await Task.sleep(nanoseconds: 30_000_000) // 30ms coalescing on rapid typing
+                guard !Task.isCancelled else { return }
+            }
             guard let self else { return }
             let computed = await self.computeSections(for: query)
             guard !Task.isCancelled else { return }

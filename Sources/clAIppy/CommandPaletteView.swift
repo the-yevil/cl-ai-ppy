@@ -499,6 +499,7 @@ private final class AppIconCache {
 
     private init() {
         cache.countLimit = 120
+        cache.totalCostLimit = 12 * 1024 * 1024 // 12 MB cap
     }
 
     func icon(forFile path: String) -> NSImage {
@@ -508,7 +509,7 @@ private final class AppIconCache {
         }
         let img = NSWorkspace.shared.icon(forFile: path)
         img.size = NSSize(width: 32, height: 32)
-        cache.setObject(img, forKey: key)
+        cache.setObject(img, forKey: key, cost: 32 * 32 * 4)
         return img
     }
 }

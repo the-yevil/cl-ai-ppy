@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import NaturalLanguage
 
@@ -5,13 +6,17 @@ public protocol TextEmbeddingProviding: Sendable {
     func embed(_ text: String) -> [Float]
 }
 
-/// 100% local, zero-dependency semantic embedder powered by Apple's NaturalLanguage embeddings
-/// with a deterministic n-gram hash vector fallback so semantic search always works offline.
+/// 100% local, zero-dependency semantic embedder powered by Apple's NaturalLanguage embeddings,
+/// Accelerated SIMD (`vDSP`) vector math, and a bounded query cache.
 public final class LocalEmbeddingService: TextEmbeddingProviding, @unchecked Sendable {
+    private static let maxCacheEntries = 64
+
     private let lock = NSLock()
     private let sentenceEmbedding: NLEmbedding?
     private let wordEmbedding: NLEmbedding?
     private let fallbackDimensions: Int
+    private var queryCache: [String: [Float]] = [:]
+    private var queryCacheOrder: [String] = []
 
     public init(fallbackDimensions: Int = 128) {
         self.fallbackDimensions = fallbackDimensions
@@ -22,6 +27,16 @@ public final class LocalEmbeddingService: TextEmbeddingProviding, @unchecked Sen
     public func embed(_ text: String) -> [Float] {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return [] }
+
+        let cacheKey = cleaned.count <= 256 ? cleaned.lowercased() : nil
+        if let cacheKey {
+            lock.lock()
+            if let cached = queryCache[cacheKey] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+        }
 
         lock.lock()
         let nlVec: [Double]? = {
@@ -53,29 +68,67 @@ public final class LocalEmbeddingService: TextEmbeddingProviding, @unchecked Sen
         }()
         lock.unlock()
 
+        let normalized: [Float]
         if let nlVec, !nlVec.isEmpty {
-            return Self.l2Normalize(nlVec.map(Float.init))
+            normalized = Self.l2Normalize(nlVec.map(Float.init))
+        } else {
+            normalized = Self.hashedNgramEmbedding(cleaned, dimensions: fallbackDimensions)
         }
 
-        // Deterministic offline lexical-semantic n-gram embedding fallback
-        return Self.hashedNgramEmbedding(cleaned, dimensions: fallbackDimensions)
+        if let cacheKey {
+            lock.lock()
+            if queryCache[cacheKey] == nil {
+                queryCacheOrder.append(cacheKey)
+                if queryCacheOrder.count > Self.maxCacheEntries {
+                    let evicted = queryCacheOrder.removeFirst()
+                    queryCache.removeValue(forKey: evicted)
+                }
+            }
+            queryCache[cacheKey] = normalized
+            lock.unlock()
+        }
+
+        return normalized
     }
 
+    /// SIMD-accelerated cosine similarity via Apple Accelerate (`vDSP`).
     public static func cosineSimilarity(_ lhs: [Float], _ rhs: [Float]) -> Double {
         guard !lhs.isEmpty, lhs.count == rhs.count else { return 0 }
-        var dot: Double = 0
-        var normA: Double = 0
-        var normB: Double = 0
-        for i in 0..<lhs.count {
-            let a = Double(lhs[i])
-            let b = Double(rhs[i])
-            dot += a * b
-            normA += a * a
-            normB += b * b
-        }
-        let denom = sqrt(normA) * sqrt(normB)
+        let n = vDSP_Length(lhs.count)
+        var dot: Float = 0
+        var normA: Float = 0
+        var normB: Float = 0
+        vDSP_dotpr(lhs, 1, rhs, 1, &dot, n)
+        vDSP_svesq(lhs, 1, &normA, n)
+        vDSP_svesq(rhs, 1, &normB, n)
+        let denom = sqrt(Double(normA)) * sqrt(Double(normB))
         guard denom > 1e-9 else { return 0 }
-        return max(-1, min(1, dot / denom))
+        return max(-1, min(1, Double(dot) / denom))
+    }
+
+    /// Zero-copy SIMD cosine similarity directly against a raw SQLite Float32 BLOB pointer.
+    /// Assumes both vectors are L2-normalized (computes exact norms as a safety guard).
+    public static func cosineSimilarity(
+        query: [Float],
+        rawBytes: UnsafeRawPointer,
+        byteCount: Int
+    ) -> Double {
+        let count = query.count
+        guard count > 0, byteCount == count * MemoryLayout<Float>.stride else { return 0 }
+        let docPtr = rawBytes.assumingMemoryBound(to: Float.self)
+        let n = vDSP_Length(count)
+        var dot: Float = 0
+        var normA: Float = 0
+        var normB: Float = 0
+        query.withUnsafeBufferPointer { qBuf in
+            guard let qBase = qBuf.baseAddress else { return }
+            vDSP_dotpr(qBase, 1, docPtr, 1, &dot, n)
+            vDSP_svesq(qBase, 1, &normA, n)
+            vDSP_svesq(docPtr, 1, &normB, n)
+        }
+        let denom = sqrt(Double(normA)) * sqrt(Double(normB))
+        guard denom > 1e-9 else { return 0 }
+        return max(-1, min(1, Double(dot) / denom))
     }
 
     public static func encodeVector(_ vector: [Float]) -> Data {
@@ -107,11 +160,9 @@ public final class LocalEmbeddingService: TextEmbeddingProviding, @unchecked Sen
         guard !tokens.isEmpty else { return vec }
 
         for token in tokens {
-            // Whole token feature (stronger weight)
             let h1 = stableHash("w:" + token)
             vec[Int(h1 % UInt64(dimensions))] += 2.0
 
-            // Character trigrams (captures morphological similarity like "permission" / "permissions")
             let chars = Array(token)
             if chars.count >= 3 {
                 for i in 0...(chars.count - 3) {
@@ -126,7 +177,6 @@ public final class LocalEmbeddingService: TextEmbeddingProviding, @unchecked Sen
     }
 
     private static func stableHash(_ string: String) -> UInt64 {
-        // FNV-1a 64-bit
         var hash: UInt64 = 14695981039346656037
         for byte in string.utf8 {
             hash ^= UInt64(byte)
@@ -136,10 +186,14 @@ public final class LocalEmbeddingService: TextEmbeddingProviding, @unchecked Sen
     }
 
     private static func l2Normalize(_ vec: [Float]) -> [Float] {
+        guard !vec.isEmpty else { return vec }
         var sumSq: Float = 0
-        for v in vec { sumSq += v * v }
+        vDSP_svesq(vec, 1, &sumSq, vDSP_Length(vec.count))
         let norm = sqrt(sumSq)
         guard norm > 1e-7 else { return vec }
-        return vec.map { $0 / norm }
+        var inv = 1.0 / norm
+        var out = Array(repeating: Float(0), count: vec.count)
+        vDSP_vsmul(vec, 1, &inv, &out, 1, vDSP_Length(vec.count))
+        return out
     }
 }

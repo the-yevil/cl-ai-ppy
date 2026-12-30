@@ -48,9 +48,37 @@ public struct ScriptExecutionOutput: Equatable, Sendable {
     }
 }
 
+private actor ScriptIndexCache {
+    private var cachedScripts: [ScriptCommandDescriptor] = []
+    private var lastScannedAt: Date?
+    private let cacheTTL: TimeInterval = 15
+    private let directory: URL
+
+    init(directory: URL) {
+        self.directory = directory
+    }
+
+    func scripts(forceRefresh: Bool = false) -> [ScriptCommandDescriptor] {
+        let now = Date()
+        if !forceRefresh,
+           let lastScannedAt,
+           now.timeIntervalSince(lastScannedAt) < cacheTTL {
+            return cachedScripts
+        }
+        let scanned = ScriptCommandProvider.discoverScripts(in: directory)
+        cachedScripts = scanned
+        lastScannedAt = now
+        return scanned
+    }
+
+    func invalidate() {
+        lastScannedAt = nil
+    }
+}
+
 /// Discovers and executes user script commands with Raycast-compatible metadata headers
 /// from `~/Library/Application Support/clAIppy/Scripts/`.
-public final class ScriptCommandProvider: CommandProvider, Sendable {
+public final class ScriptCommandProvider: CommandProvider, @unchecked Sendable {
     public static let providerID = "utilities.scripts"
 
     public let id: String = ScriptCommandProvider.providerID
@@ -59,9 +87,15 @@ public final class ScriptCommandProvider: CommandProvider, Sendable {
     public let priority: Int = 60
 
     public let scriptsDirectory: URL
+    private let cache: ScriptIndexCache
 
     public init(scriptsDirectory: URL = ScriptCommandProvider.defaultScriptsDirectory()) {
         self.scriptsDirectory = scriptsDirectory
+        self.cache = ScriptIndexCache(directory: scriptsDirectory)
+    }
+
+    public func warmUp() async {
+        _ = await cache.scripts(forceRefresh: true)
     }
 
     public static func defaultScriptsDirectory() -> URL {
@@ -76,7 +110,7 @@ public final class ScriptCommandProvider: CommandProvider, Sendable {
 
     public func results(for query: String) async -> [CommandItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let discovered = Self.discoverScripts(in: scriptsDirectory)
+        let discovered = await cache.scripts()
 
         var items: [CommandItem] = []
 
@@ -423,8 +457,9 @@ public final class ScriptCommandProvider: CommandProvider, Sendable {
                         title: "Create & Reveal",
                         icon: "doc.badge.plus",
                         shortcutDisplay: "↵"
-                    ) {
+                    ) { [cache] in
                         let sampleURL = Self.createSampleScript(in: dir)
+                        await cache.invalidate()
                         if let sampleURL {
                             NSWorkspace.shared.activateFileViewerSelecting([sampleURL])
                             return .keepOpen(toast: "Created \(sampleURL.lastPathComponent)")

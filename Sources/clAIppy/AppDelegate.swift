@@ -124,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var statusItem: NSStatusItem?
     private var panel: ClipboardPanel?
+    private var visualEffectView: NSVisualEffectView?
     private var hotKeyManager: GlobalHotKeyManager?
     private var previousApp: NSRunningApplication?
     private var cancellables: Set<AnyCancellable> = []
@@ -362,7 +363,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let visualEffect = NSVisualEffectView(frame: NSRect(origin: .zero, size: initialSize))
         visualEffect.material = .popover
         visualEffect.blendingMode = .behindWindow
-        visualEffect.state = .active
+        // Keep inactive while hidden so WindowServer doesn't run backdrop-blur shaders idle.
+        visualEffect.state = .inactive
         visualEffect.wantsLayer = true
         visualEffect.layer?.cornerRadius = 13
         visualEffect.layer?.masksToBounds = true
@@ -371,6 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         visualEffect.addSubview(hostingView)
 
         panel.contentView = visualEffect
+        self.visualEffectView = visualEffect
         self.panel = panel
     }
 
@@ -494,6 +497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let mode = desiredPresentationMode(for: initialRoute)
         activePresentationMode = mode
         positionPanel(panel, mode: mode)
+        visualEffectView?.state = .active
 
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -504,6 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func closePanel() {
         removeEventMonitors()
         popoverState.closeActionPanel()
+        visualEffectView?.state = .inactive
         panel?.orderOut(nil)
     }
 

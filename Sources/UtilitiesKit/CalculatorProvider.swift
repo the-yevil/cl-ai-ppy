@@ -114,15 +114,31 @@ public final class CalculatorProvider: CommandProvider, Sendable {
         return nil
     }
 
+    // MARK: - Precompiled Regexes (zero per-keystroke compilation overhead)
+
+    private static let baseConversionRegex = try! NSRegularExpression(
+        pattern: #"^([0-9a-fxbo]+)\s+(?:to|in)\s+(hex|dec|decimal|bin|binary|oct|octal)$"#,
+        options: .caseInsensitive
+    )
+    private static let unitConversionRegex = try! NSRegularExpression(
+        pattern: #"^(-?[0-9][0-9,]*(?:\.[0-9]+)?)\s*([a-z°]+)\s+(?:to|in)\s+([a-z°]+)$"#,
+        options: .caseInsensitive
+    )
+    private static let percentOfRegex = try! NSRegularExpression(
+        pattern: #"^(-?[0-9]+(?:\.[0-9]+)?)\s*%\s+of\s+(-?[0-9][0-9,]*(?:\.[0-9]+)?)$"#,
+        options: .caseInsensitive
+    )
+    private static let percentAddSubRegex = try! NSRegularExpression(
+        pattern: #"^(-?[0-9][0-9,]*(?:\.[0-9]+)?)\s*([+-])\s*([0-9]+(?:\.[0-9]+)?)\s*%$"#
+    )
+
     // MARK: - Base Conversions
 
     private static func evaluateBaseConversion(_ query: String) -> CalculationOutput? {
         let lower = query.lowercased()
 
         // Explicit "255 to hex" / "255 in bin" / "0xff to dec"
-        let pattern = #"^([0-9a-fxbo]+)\s+(?:to|in)\s+(hex|dec|decimal|bin|binary|oct|octal)$"#
-        if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-           let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+        if let match = baseConversionRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
            let numRange = Range(match.range(at: 1), in: lower),
            let targetRange = Range(match.range(at: 2), in: lower),
            let intVal = parseIntegerLiteral(String(lower[numRange])) {
@@ -242,9 +258,7 @@ public final class CalculatorProvider: CommandProvider, Sendable {
     }
 
     private static func evaluateUnitConversion(_ query: String) -> CalculationOutput? {
-        let pattern = #"^(-?[0-9][0-9,]*(?:\.[0-9]+)?)\s*([a-z°]+)\s+(?:to|in)\s+([a-z°]+)$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-              let match = regex.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
+        guard let match = unitConversionRegex.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
               let valRange = Range(match.range(at: 1), in: query),
               let fromRange = Range(match.range(at: 2), in: query),
               let toRange = Range(match.range(at: 3), in: query) else {
@@ -336,9 +350,7 @@ public final class CalculatorProvider: CommandProvider, Sendable {
 
     private static func evaluatePercentageExpression(_ query: String) -> CalculationOutput? {
         // "15% of 240"
-        let ofPattern = #"^(-?[0-9]+(?:\.[0-9]+)?)\s*%\s+of\s+(-?[0-9][0-9,]*(?:\.[0-9]+)?)$"#
-        if let regex = try? NSRegularExpression(pattern: ofPattern, options: .caseInsensitive),
-           let match = regex.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
+        if let match = percentOfRegex.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
            let pctRange = Range(match.range(at: 1), in: query),
            let baseRange = Range(match.range(at: 2), in: query),
            let pct = Double(query[pctRange]),
@@ -357,9 +369,7 @@ public final class CalculatorProvider: CommandProvider, Sendable {
         }
 
         // "200 + 15%" or "200 - 20%"
-        let addSubPattern = #"^(-?[0-9][0-9,]*(?:\.[0-9]+)?)\s*([+-])\s*([0-9]+(?:\.[0-9]+)?)\s*%$"#
-        if let regex = try? NSRegularExpression(pattern: addSubPattern),
-           let match = regex.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
+        if let match = percentAddSubRegex.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
            let baseRange = Range(match.range(at: 1), in: query),
            let opRange = Range(match.range(at: 2), in: query),
            let pctRange = Range(match.range(at: 3), in: query),

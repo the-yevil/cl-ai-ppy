@@ -115,6 +115,7 @@ struct MemoryTests {
     func memoryManagerCaptureIndexingAndTodoDedup() async throws {
         let store = try MemoryStore(databasePath: ":memory:")
         let manager = MemoryManager(store: store, userDefaults: makeEphemeralDefaults())
+        manager.llmConfig.useAppleFoundationModels = false
 
         let asset = CapturedAsset(
             kind: .screenshot,
@@ -223,5 +224,42 @@ struct MemoryTests {
         let contentArr = ((searchResp["result"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
         let text = contentArr.first?["text"] as? String ?? ""
         #expect(text.contains("Docker compose networking error"))
+    }
+
+    @Test("Zero-copy SIMD cosine similarity matches standard formula and scales cleanly across 300 docs")
+    func zeroCopySIMDCosineAndSearchLatency() throws {
+        let embedder = LocalEmbeddingService()
+        let v1 = embedder.embed("swift memory optimization metal gpu")
+        let v2 = embedder.embed("gpu and memory optimization in swift")
+        let expected = LocalEmbeddingService.cosineSimilarity(v1, v2)
+        let rawData = LocalEmbeddingService.encodeVector(v2)
+        let zeroCopy = rawData.withUnsafeBytes { ptr in
+            LocalEmbeddingService.cosineSimilarity(
+                query: v1,
+                rawBytes: ptr.baseAddress!,
+                byteCount: rawData.count
+            )
+        }
+        #expect(abs(expected - zeroCopy) < 1e-5)
+
+        let store = try MemoryStore(databasePath: ":memory:", embedder: embedder)
+        for i in 0..<300 {
+            try store.upsert(
+                document: MemoryDocument(
+                    id: "bulk-\(i)",
+                    kind: .screenshot,
+                    title: i == 177 ? "Metal GPU Texture Budget Report" : "Sample capture item \(i)",
+                    body: i == 177 ? "VRAM footprint reduced by 90 percent with downsampling" : "Routine log line \(i)",
+                    tags: i == 177 ? ["gpu", "memory", "performance"] : ["log"]
+                )
+            )
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let hits = store.searchDocuments(query: "gpu memory performance", limit: 10)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+
+        #expect(hits.first?.document.id == "bulk-177")
+        #expect(elapsedMs < 350.0)
     }
 }

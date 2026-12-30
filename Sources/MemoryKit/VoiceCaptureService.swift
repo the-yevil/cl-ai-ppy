@@ -14,6 +14,7 @@ public final class VoiceCaptureService: ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private let recognizer: SFSpeechRecognizer?
+    private var lastLevelPublishTime: CFAbsoluteTime = 0
 
     public init(locale: Locale = .current) {
         self.recognizer = SFSpeechRecognizer(locale: locale)
@@ -52,11 +53,17 @@ public final class VoiceCaptureService: ObservableObject {
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        // Use a larger buffer (4096 frames ≈ 92ms) + 15 Hz UI throttle to minimize CPU/GPU wakeups.
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             request.append(buffer)
             let rms = Self.computeRMS(buffer: buffer)
+            let now = CFAbsoluteTimeGetCurrent()
             Task { @MainActor [weak self] in
-                self?.audioLevel = rms
+                guard let self else { return }
+                if (now - self.lastLevelPublishTime) >= 0.066, abs(self.audioLevel - rms) >= 0.02 {
+                    self.lastLevelPublishTime = now
+                    self.audioLevel = rms
+                }
             }
         }
 

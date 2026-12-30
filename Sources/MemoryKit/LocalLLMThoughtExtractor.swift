@@ -242,17 +242,45 @@ public enum LocalLLMThoughtExtractor {
         )
     }
 
+    private static let bulletStripRegex = try! NSRegularExpression(
+        pattern: #"^[-*•]\s*(\[[ xX]\]\s*)?"#
+    )
+    private static let connectorSplitRegex = try! NSRegularExpression(
+        pattern: #"\s+(?:and\s+)?also\s+"#,
+        options: .caseInsensitive
+    )
+    private static let sentenceSplitRegex = try! NSRegularExpression(
+        pattern: #"[.!?;\n]+"#
+    )
+    private static let dueHintRegexes: [NSRegularExpression] = [
+        #"\b(by\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|eod|end of day|next week))\b"#,
+        #"\b(tomorrow(?:\s+(?:morning|afternoon|evening|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?)\b"#,
+        #"\b(today(?:\s+(?:afternoon|evening|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?)\b"#,
+        #"\b(next\s+(?:week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b"#,
+        #"\b(at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm))\b"#,
+        #"\b(in\s+\d+\s+(?:minutes?|hours?|days?))\b"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+
     private static func splitIntoClauses(_ text: String) -> [String] {
         var results: [String] = []
         let lines = text.components(separatedBy: .newlines)
         for line in lines {
-            let strippedBullet = line
-                .trimmingCharacters(in: .whitespaces)
-                .replacingOccurrences(of: #"^[-*•]\s*(\[[ xX]\]\s*)?"#, with: "", options: .regularExpression)
-            // Split on sentence boundaries (., !, ?, ;) and spoken connectors (" and also ", " also ")
-            let rough = strippedBullet
-                .replacingOccurrences(of: #"\s+(?:and\s+)?also\s+"#, with: "\n", options: [.regularExpression, .caseInsensitive])
-                .replacingOccurrences(of: #"[.!?;\n]+"#, with: "\n", options: .regularExpression)
+            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
+            let strippedBullet = bulletStripRegex.stringByReplacingMatches(
+                in: trimmedLine,
+                range: NSRange(trimmedLine.startIndex..., in: trimmedLine),
+                withTemplate: ""
+            )
+            let afterConnectors = connectorSplitRegex.stringByReplacingMatches(
+                in: strippedBullet,
+                range: NSRange(strippedBullet.startIndex..., in: strippedBullet),
+                withTemplate: "\n"
+            )
+            let rough = sentenceSplitRegex.stringByReplacingMatches(
+                in: afterConnectors,
+                range: NSRange(afterConnectors.startIndex..., in: afterConnectors),
+                withTemplate: "\n"
+            )
             for part in rough.components(separatedBy: "\n") {
                 let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty {
@@ -312,20 +340,11 @@ public enum LocalLLMThoughtExtractor {
     }
 
     private static func extractDueHint(from text: String) -> String? {
-        let patterns = [
-            #"\b(by\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|eod|end of day|next week))\b"#,
-            #"\b(tomorrow(?:\s+(?:morning|afternoon|evening|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?)\b"#,
-            #"\b(today(?:\s+(?:afternoon|evening|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?)\b"#,
-            #"\b(next\s+(?:week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b"#,
-            #"\b(at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm))\b"#,
-            #"\b(in\s+\d+\s+(?:minutes?|hours?|days?))\b"#,
-        ]
-
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-               let range = Range(match.range(at: 1), in: text) {
-                return String(text[range])
+        let range = NSRange(text.startIndex..., in: text)
+        for regex in dueHintRegexes {
+            if let match = regex.firstMatch(in: text, range: range),
+               let swiftRange = Range(match.range(at: 1), in: text) {
+                return String(text[swiftRange])
             }
         }
         return nil

@@ -137,4 +137,43 @@ struct CaptureTests {
         let shotMatches = await provider.results(for: "screenshot")
         #expect(shotMatches.contains { $0.id == "capture.area" })
     }
+
+    @Test("GIFEncoder deduplicates idle frames, caps Retina GIF dimensions, and downsamples thumbnails")
+    func performanceDeduplicationAndThumbnailDownsampling() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("perf-cap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Consecutive identical frames collapse into one frame with accumulated delay
+        let imgA = makeSolidImage(width: 120, height: 80, red: 0.2, green: 0.6, blue: 0.8)
+        let imgB = makeSolidImage(width: 120, height: 80, red: 0.9, green: 0.1, blue: 0.1)
+        let rawFrames = [
+            GIFFrame(image: imgA, delaySeconds: 0.1),
+            GIFFrame(image: imgA, delaySeconds: 0.1),
+            GIFFrame(image: imgA, delaySeconds: 0.1),
+            GIFFrame(image: imgA, delaySeconds: 0.1),
+            GIFFrame(image: imgB, delaySeconds: 0.1),
+        ]
+        let compact = GIFEncoder.deduplicateConsecutiveFrames(rawFrames)
+        #expect(compact.count == 2)
+        #expect(abs(compact[0].delaySeconds - 0.4) < 0.001)
+
+        // 2. GIF capture dimensions cap to 1x logical and maxDimension with even pixel alignment
+        let dims = GIFEncoder.computeCapturePixelDimensions(
+            logicalSize: CGSize(width: 1800, height: 1000),
+            backingScale: 2.0,
+            maxDimension: 1280,
+            isGIF: true
+        )
+        #expect(dims.width == 1280)
+        #expect(dims.width % 2 == 0)
+        #expect(dims.height % 2 == 0)
+        #expect(dims.height <= 720)
+
+        // 3. ImageIO thumbnail downsampling produces bounded bitmap dimensions
+        let pngURL = tempDir.appendingPathComponent("large.png")
+        try GIFEncoder.writePNG(makeSolidImage(width: 600, height: 300, red: 0.3, green: 0.3, blue: 0.7), to: pngURL)
+        let thumb = try #require(GIFEncoder.downsampleThumbnail(at: pngURL, maxPixelSize: 120))
+        #expect(max(thumb.width, thumb.height) <= 120)
+    }
 }

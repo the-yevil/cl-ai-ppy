@@ -6,11 +6,16 @@ import Foundation
 import ScreenCaptureKit
 
 private final class FrameBufferOutput: NSObject, SCStreamOutput, @unchecked Sendable {
+    private static let maxMemoryBudgetBytes = 96 * 1024 * 1024 // Hard 96 MB RAM cap during GIF capture
+    private static let maxSingleFrameDelay: Double = 2.0
+
     private let lock = NSLock()
     private var frames: [GIFFrame] = []
+    private var bufferedBytes: Int = 0
     private let frameDelay: Double
     private let maxFrames: Int
-    private let ciContext = CIContext(options: nil)
+    // Disable intermediate GPU texture caching so Metal VRAM stays flat across long recordings.
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private var singleFrameContinuation: CheckedContinuation<CGImage, Error>?
 
     init(fps: Int, maxDuration: TimeInterval) {
@@ -35,34 +40,50 @@ private final class FrameBufferOutput: NSObject, SCStreamOutput, @unchecked Send
             return
         }
 
-        let ciImage = CIImage(cvImageBuffer: pixelBuffer)
-        let rect = CGRect(
-            x: 0,
-            y: 0,
-            width: CVPixelBufferGetWidth(pixelBuffer),
-            height: CVPixelBufferGetHeight(pixelBuffer)
-        )
-        guard let cgImage = ciContext.createCGImage(ciImage, from: rect) else { return }
+        autoreleasepool {
+            let ciImage = CIImage(cvImageBuffer: pixelBuffer)
+            let rect = CGRect(
+                x: 0,
+                y: 0,
+                width: CVPixelBufferGetWidth(pixelBuffer),
+                height: CVPixelBufferGetHeight(pixelBuffer)
+            )
+            guard let cgImage = ciContext.createCGImage(ciImage, from: rect) else { return }
 
-        lock.lock()
-        if let cont = singleFrameContinuation {
-            singleFrameContinuation = nil
+            lock.lock()
+            if let cont = singleFrameContinuation {
+                singleFrameContinuation = nil
+                lock.unlock()
+                cont.resume(returning: cgImage)
+                return
+            }
+
+            let fingerprint = GIFEncoder.frameFingerprint(cgImage)
+            if let lastIdx = frames.indices.last,
+               frames[lastIdx].fingerprint == fingerprint,
+               frames[lastIdx].delaySeconds + frameDelay <= Self.maxSingleFrameDelay {
+                // Idle screen: extend previous frame's delay and immediately drop duplicate CGImage!
+                frames[lastIdx].delaySeconds += frameDelay
+                lock.unlock()
+                return
+            }
+
+            let frame = GIFFrame(image: cgImage, delaySeconds: frameDelay, fingerprint: fingerprint)
+            let estBytes = frame.estimatedMemoryBytes
+            if frames.count < maxFrames && (bufferedBytes + estBytes) <= Self.maxMemoryBudgetBytes {
+                frames.append(frame)
+                bufferedBytes += estBytes
+            }
             lock.unlock()
-            cont.resume(returning: cgImage)
-            return
         }
-
-        if frames.count < maxFrames {
-            frames.append(GIFFrame(image: cgImage, delaySeconds: frameDelay))
-        }
-        lock.unlock()
     }
 
     func drainFrames() -> [GIFFrame] {
         lock.lock()
         defer { lock.unlock() }
         let copy = frames
-        frames.removeAll()
+        frames.removeAll(keepingCapacity: false)
+        bufferedBytes = 0
         return copy
     }
 }
@@ -207,9 +228,16 @@ public final class CaptureManager: ObservableObject {
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let streamConfig = SCStreamConfiguration()
+        let pixelDims = GIFEncoder.computeCapturePixelDimensions(
+            logicalSize: localSourceRect.size,
+            backingScale: scale,
+            maxDimension: config.maxDimension,
+            isGIF: true
+        )
         streamConfig.sourceRect = localSourceRect
-        streamConfig.width = max(2, Int(localSourceRect.width * scale))
-        streamConfig.height = max(2, Int(localSourceRect.height * scale))
+        streamConfig.width = pixelDims.width
+        streamConfig.height = pixelDims.height
+        streamConfig.queueDepth = 3
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(config.fps))
         streamConfig.showsCursor = true
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
