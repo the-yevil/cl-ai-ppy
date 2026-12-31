@@ -768,13 +768,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Screen Recording Permission Required"
-        alert.informativeText = "Enable cl(AI)ppy under System Settings → Privacy & Security → Screen & System Audio Recording, then reopen cl(AI)ppy to capture screenshots and GIFs."
+        alert.informativeText = """
+        Enable cl(AI)ppy under System Settings → Privacy & Security → Screen & System Audio Recording, then click Relaunch cl(AI)ppy.
+
+        Tip: If cl(AI)ppy is already checked from an earlier build, select it and click “–” to remove the stale entry, then toggle it back on.
+        """
         alert.addButton(withTitle: "Open Screen Recording Settings")
+        alert.addButton(withTitle: "Relaunch cl(AI)ppy")
         alert.addButton(withTitle: "Cancel")
 
-        if alert.runModal() == .alertFirstButtonReturn,
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn,
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
+        } else if response == .alertSecondButtonReturn {
+            relaunchSelf()
+        }
+    }
+
+    private func relaunchSelf() {
+        let bundleURL = Bundle.main.bundleURL
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
+            Task { @MainActor in
+                NSApp.terminate(nil)
+            }
         }
     }
 

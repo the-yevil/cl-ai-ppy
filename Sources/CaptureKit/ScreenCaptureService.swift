@@ -148,10 +148,8 @@ public final class CaptureManager: ObservableObject {
     // MARK: - Screenshot Capture
 
     public func captureInteractiveArea(sourceAppName: String?) async throws -> CapturedAsset {
-        guard CGPreflightScreenCaptureAccess() else {
-            _ = CGRequestScreenCaptureAccess()
-            throw CaptureError.screenRecordingPermissionDenied
-        }
+        // Verify permission via ScreenCaptureKit directly (CGPreflightScreenCaptureAccess can return stale false).
+        _ = try await shareableContent()
 
         guard let cocoaRect = await regionSelector.selectRegion(
             prompt: "Drag to capture screenshot · Esc to cancel"
@@ -220,11 +218,8 @@ public final class CaptureManager: ObservableObject {
     ) async throws {
         guard !isRecordingGIF else { return }
 
-        guard CGPreflightScreenCaptureAccess() else {
-            captureLog.warning("Screen Recording permission not granted; requesting access.")
-            _ = CGRequestScreenCaptureAccess()
-            throw CaptureError.screenRecordingPermissionDenied
-        }
+        // Probe ScreenCaptureKit directly as source of truth (avoids CGPreflightScreenCaptureAccess false-negative loops).
+        _ = try await shareableContent()
 
         guard let cocoaRect = await regionSelector.selectRegion(
             prompt: "Drag region to record GIF · Esc to cancel"
@@ -416,11 +411,18 @@ public final class CaptureManager: ObservableObject {
     // MARK: - ScreenCaptureKit Helpers
 
     private func shareableContent() async throws -> SCShareableContent {
-        guard CGPreflightScreenCaptureAccess() else {
-            _ = CGRequestScreenCaptureAccess()
-            throw CaptureError.screenRecordingPermissionDenied
+        do {
+            return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        } catch {
+            let nsErr = error as NSError
+            captureLog.warning("SCShareableContent failed (domain=\(nsErr.domain, privacy: .public), code=\(nsErr.code)): \(nsErr.localizedDescription, privacy: .public)")
+            // SCStreamError.userDeclined == -3801 (or TCC permission error)
+            if nsErr.code == -3801 || nsErr.localizedDescription.lowercased().contains("declined") || nsErr.localizedDescription.lowercased().contains("permission") {
+                _ = CGRequestScreenCaptureAccess()
+                throw CaptureError.screenRecordingPermissionDenied
+            }
+            throw CaptureError.captureFailed(error.localizedDescription)
         }
-        return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     }
 
     private func captureScreenRect(_ cocoaRect: CGRect) async throws -> CGImage {
