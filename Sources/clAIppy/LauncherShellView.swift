@@ -3,6 +3,7 @@ import clAIppyCore
 import LauncherCore
 import MemoryKit
 import SwiftUI
+import UtilitiesKit
 
 struct LauncherShellView: View {
     @ObservedObject var navigation: NavigationController
@@ -10,6 +11,7 @@ struct LauncherShellView: View {
     @ObservedObject var clipboardManager: ClipboardManager
     @ObservedObject var captureManager: CaptureManager
     @ObservedObject var memoryManager: MemoryManager
+    @ObservedObject var windowManagerService: WindowManagerService
     @ObservedObject var secretVaultManager: SecretVaultManager
     @ObservedObject var agentServerManager: AgentServerManager
     @ObservedObject var biometricAuthManager: BiometricAuthManager
@@ -21,6 +23,8 @@ struct LauncherShellView: View {
     let onOpenLauncherWithQuery: (String) -> Void
     let onCaptureArea: () -> Void
     let onToggleGIF: () -> Void
+    let onApplyWindowPreset: (WindowLayoutPreset, pid_t?) -> Void
+    let defaultWindowTargetApp: () -> NSRunningApplication?
     let onSelectItem: (ClipboardItem) -> Void
     let onSelectRedacted: (ClipboardItem) -> Void
     let onKeepSecret: (ClipboardItem) -> Void
@@ -98,6 +102,17 @@ struct LauncherShellView: View {
                     onCompleteStitch: onCompleteStitch,
                     onClearHistory: onClearHistory,
                     onQuit: onQuit
+                )
+
+            case .windowManager:
+                WindowManagerView(
+                    windowManager: windowManagerService,
+                    defaultTargetApp: defaultWindowTargetApp(),
+                    onApplyPreset: onApplyWindowPreset,
+                    onBack: {
+                        navigation.pop()
+                        state.focusTrigger = UUID()
+                    }
                 )
 
             case .visualMemory(let selectedID):
@@ -221,6 +236,7 @@ struct LauncherShellView: View {
                     agentServerManager: agentServerManager,
                     commandRegistry: registry,
                     memoryManager: memoryManager,
+                    windowManagerService: windowManagerService,
                     state: state,
                     onOpenIgnoredApps: {
                         navigation.push(.ignoredApps)

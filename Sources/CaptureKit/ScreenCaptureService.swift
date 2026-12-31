@@ -183,15 +183,39 @@ public final class CaptureManager: ObservableObject {
         sourceAppName: String?
     ) async throws -> CapturedAsset {
         let id = UUID()
-        let fileURL = capturesDirectory.appendingPathComponent("shot-\(id.uuidString).png")
-        try GIFEncoder.writePNG(cgImage, to: fileURL)
+        let createdAt = Date()
+        let shortID = String(id.uuidString.prefix(8)).lowercased()
+        let filename = "clAIppy-screenshot-\(CapturedAsset.filenameTimestamp(for: createdAt))-\(shortID).png"
+        let fileURL = capturesDirectory.appendingPathComponent(filename)
 
-        let ocrText = await ocrService.recognizeText(in: cgImage)
-        let tags = VisionOCRService.autoSuggestTags(from: ocrText, sourceAppName: sourceAppName)
+        async let ocrTask = ocrService.recognizeText(in: cgImage)
+        async let visualTask = ocrService.classifyImage(cgImage)
+        let (ocrText, visualLabels) = await (ocrTask, visualTask)
+
+        let tags = VisionOCRService.autoSuggestTags(
+            from: ocrText,
+            sourceAppName: sourceAppName,
+            kind: .screenshot,
+            visualLabels: visualLabels,
+            createdAt: createdAt,
+            createdByClaippy: true
+        )
         let label = VisionOCRService.suggestDefaultLabel(
             from: ocrText,
             sourceAppName: sourceAppName,
-            kind: .screenshot
+            kind: .screenshot,
+            date: createdAt
+        )
+
+        let description = "\(label) | Created via cl(AI)ppy | Tags: \(tags.joined(separator: ", "))"
+        try GIFEncoder.writePNG(cgImage, to: fileURL, createdAt: createdAt, description: description)
+        CaptureFileMetadata.apply(
+            to: fileURL,
+            tags: tags,
+            createdAt: createdAt,
+            kind: .screenshot,
+            sourceAppName: sourceAppName,
+            createdByClaippy: true
         )
 
         let asset = CapturedAsset(
@@ -203,7 +227,9 @@ public final class CaptureManager: ObservableObject {
             ocrText: ocrText,
             sourceAppName: sourceAppName,
             pixelWidth: cgImage.width,
-            pixelHeight: cgImage.height
+            pixelHeight: cgImage.height,
+            createdAt: createdAt,
+            createdByClaippy: true
         )
 
         insertAsset(asset)
@@ -343,26 +369,70 @@ public final class CaptureManager: ObservableObject {
         }
 
         let id = UUID()
-        let outputURL = capturesDirectory.appendingPathComponent("clip-\(id.uuidString).gif")
+        let createdAt = Date()
+        let shortID = String(id.uuidString.prefix(8)).lowercased()
+        let filename = "clAIppy-gif-\(CapturedAsset.filenameTimestamp(for: createdAt))-\(shortID).gif"
+        let outputURL = capturesDirectory.appendingPathComponent(filename)
+
+        // Sample up to 3 keyframes (start, middle, end) for OCR + visual classification
+        let keyframeIndices: [Int] = {
+            if frames.count == 1 { return [0] }
+            if frames.count == 2 { return [0, 1] }
+            return [0, frames.count / 2, frames.count - 1]
+        }()
+
+        var ocrLines: [String] = []
+        var seenLines: Set<String> = []
+        var visualLabels: [String] = []
+        for idx in keyframeIndices {
+            let img = frames[idx].image
+            async let textTask = ocrService.recognizeText(in: img)
+            async let labelTask = ocrService.classifyImage(img)
+            let (text, labels) = await (textTask, labelTask)
+            for line in text.split(whereSeparator: \.isNewline) {
+                let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty, seenLines.insert(clean).inserted {
+                    ocrLines.append(clean)
+                }
+            }
+            visualLabels.append(contentsOf: labels)
+        }
+        let mergedOCR = ocrLines.joined(separator: "\n")
+
+        let tags = VisionOCRService.autoSuggestTags(
+            from: mergedOCR,
+            sourceAppName: sourceApp,
+            kind: .gif,
+            visualLabels: visualLabels,
+            createdAt: createdAt,
+            createdByClaippy: true
+        )
+        let label = VisionOCRService.suggestDefaultLabel(
+            from: mergedOCR,
+            sourceAppName: sourceApp,
+            kind: .gif,
+            date: createdAt
+        )
+        let description = "\(label) | Created via cl(AI)ppy | Tags: \(tags.joined(separator: ", "))"
+
         let dimensions = try await Task.detached(priority: .userInitiated) {
             try GIFEncoder.encode(
                 frames: frames,
                 to: outputURL,
                 maxDimension: config.maxDimension,
-                loopCount: config.loopCount
+                loopCount: config.loopCount,
+                createdAt: createdAt,
+                description: description
             )
         }.value
 
-        // Run OCR on the first frame so the GIF is also searchable by on-screen text!
-        let firstFrameOCR = await ocrService.recognizeText(in: frames[0].image)
-        var tags = VisionOCRService.autoSuggestTags(from: firstFrameOCR, sourceAppName: sourceApp)
-        if !tags.contains("gif") {
-            tags.insert("gif", at: 0)
-        }
-        let label = VisionOCRService.suggestDefaultLabel(
-            from: firstFrameOCR,
+        CaptureFileMetadata.apply(
+            to: outputURL,
+            tags: tags,
+            createdAt: createdAt,
+            kind: .gif,
             sourceAppName: sourceApp,
-            kind: .gif
+            createdByClaippy: true
         )
 
         let asset = CapturedAsset(
@@ -371,12 +441,14 @@ public final class CaptureManager: ObservableObject {
             filePath: outputURL.path,
             label: label,
             tags: tags,
-            ocrText: firstFrameOCR,
+            ocrText: mergedOCR,
             sourceAppName: sourceApp,
             pixelWidth: dimensions.width,
             pixelHeight: dimensions.height,
             frameCount: frames.count,
-            durationSeconds: duration
+            durationSeconds: duration,
+            createdAt: createdAt,
+            createdByClaippy: true
         )
 
         insertAsset(asset)
@@ -391,8 +463,62 @@ public final class CaptureManager: ObservableObject {
         assets[idx].tags = tags
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let updated = assets[idx]
+        CaptureFileMetadata.apply(
+            to: URL(fileURLWithPath: updated.filePath),
+            tags: updated.tags,
+            createdAt: updated.createdAt,
+            kind: updated.kind,
+            sourceAppName: updated.sourceAppName,
+            createdByClaippy: updated.createdByClaippy
+        )
         saveAssets()
-        onAssetUpdated?(assets[idx])
+        onAssetUpdated?(updated)
+    }
+
+    /// Re-runs Vision OCR + visual classification + creation date/origin tagging on an existing capture.
+    public func retagAsset(id: UUID) async {
+        guard let idx = assets.firstIndex(where: { $0.id == id }) else { return }
+        let existing = assets[idx]
+        let fileURL = URL(fileURLWithPath: existing.filePath)
+
+        var ocrText = existing.ocrText
+        var visualLabels: [String] = []
+        if let cgImage = GIFEncoder.downsampleThumbnail(at: fileURL, maxPixelSize: 1600) {
+            async let ocrTask = ocrService.recognizeText(in: cgImage)
+            async let visualTask = ocrService.classifyImage(cgImage)
+            let (newOCR, labels) = await (ocrTask, visualTask)
+            if !newOCR.isEmpty {
+                ocrText = newOCR
+            }
+            visualLabels = labels
+        }
+
+        let suggested = VisionOCRService.autoSuggestTags(
+            from: ocrText,
+            sourceAppName: existing.sourceAppName,
+            kind: existing.kind,
+            visualLabels: visualLabels,
+            createdAt: existing.createdAt,
+            createdByClaippy: existing.createdByClaippy
+        )
+        var seen: Set<String> = []
+        let merged = (suggested + existing.tags).filter { seen.insert($0).inserted }
+
+        guard let currentIdx = assets.firstIndex(where: { $0.id == id }) else { return }
+        assets[currentIdx].ocrText = ocrText
+        assets[currentIdx].tags = Array(merged.prefix(12))
+        let updated = assets[currentIdx]
+        CaptureFileMetadata.apply(
+            to: fileURL,
+            tags: updated.tags,
+            createdAt: updated.createdAt,
+            kind: updated.kind,
+            sourceAppName: updated.sourceAppName,
+            createdByClaippy: updated.createdByClaippy
+        )
+        saveAssets()
+        onAssetUpdated?(updated)
     }
 
     public func deleteAsset(_ asset: CapturedAsset) {
@@ -510,8 +636,33 @@ public final class CaptureManager: ObservableObject {
         guard let data = try? Data(contentsOf: metadataURL) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode([CapturedAsset].self, from: data) {
-            assets = decoded.filter { FileManager.default.fileExists(atPath: $0.filePath) }
+        if var decoded = try? decoder.decode([CapturedAsset].self, from: data) {
+            decoded = decoded.filter { FileManager.default.fileExists(atPath: $0.filePath) }
+            var mutated = false
+            for idx in decoded.indices where decoded[idx].tags.isEmpty {
+                let autoTags = VisionOCRService.autoSuggestTags(
+                    from: decoded[idx].ocrText,
+                    sourceAppName: decoded[idx].sourceAppName,
+                    kind: decoded[idx].kind,
+                    visualLabels: [],
+                    createdAt: decoded[idx].createdAt,
+                    createdByClaippy: decoded[idx].createdByClaippy
+                )
+                decoded[idx].tags = autoTags
+                CaptureFileMetadata.apply(
+                    to: URL(fileURLWithPath: decoded[idx].filePath),
+                    tags: autoTags,
+                    createdAt: decoded[idx].createdAt,
+                    kind: decoded[idx].kind,
+                    sourceAppName: decoded[idx].sourceAppName,
+                    createdByClaippy: decoded[idx].createdByClaippy
+                )
+                mutated = true
+            }
+            assets = decoded
+            if mutated {
+                saveAssets()
+            }
         }
     }
 

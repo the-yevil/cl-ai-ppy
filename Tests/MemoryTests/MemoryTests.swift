@@ -7,9 +7,13 @@ import Testing
 
 private final class DummyPasteboard: PasteboardClient {
     var changeCount: Int = 0
+    var currentContent: ClipboardContent?
     func isSensitiveOrTransient() -> Bool { false }
-    func readContent() -> ClipboardContent? { nil }
-    func writeContent(_ content: ClipboardContent) { changeCount += 1 }
+    func readContent() -> ClipboardContent? { currentContent }
+    func writeContent(_ content: ClipboardContent) {
+        currentContent = content
+        changeCount += 1
+    }
 }
 
 private func makeEphemeralDefaults() -> UserDefaults {
@@ -261,5 +265,107 @@ struct MemoryTests {
 
         #expect(hits.first?.document.id == "bulk-177")
         #expect(elapsedMs < 350.0)
+    }
+
+    @Test("MCP exposes rich ranked clipboard context, latest clip, queue, and MCP resources")
+    func mcpRichClipboardContextAndResources() throws {
+        let store = try MemoryStore(databasePath: ":memory:")
+        let memory = MemoryManager(store: store, userDefaults: makeEphemeralDefaults())
+
+        final class AppBox: @unchecked Sendable {
+            var current = SourceAppInfo(name: "Terminal", bundleID: "com.apple.Terminal")
+        }
+        let appBox = AppBox()
+        let pb = DummyPasteboard()
+        let clipboard = ClipboardManager(
+            pasteboard: pb,
+            historyStore: InMemoryHistoryStore(),
+            userDefaults: makeEphemeralDefaults(),
+            captureInitialItem: false,
+            startImmediately: false,
+            frontmostAppProvider: { appBox.current }
+        )
+        clipboard.onItemRecorded = { item in
+            guard !item.isSecret, case .text(let s) = item.content else { return }
+            let meta = ClipboardContextAnalyzer.analyze(item)
+            memory.indexClipboardText(s, id: item.id, sourceApp: item.sourceAppName, tags: meta.contentKinds, createdAt: item.copiedAt)
+        }
+
+        // Record 3 clips: a docker error, a URL+JSON snippet, and a secret (must be redacted)
+        pb.currentContent = .text("Fatal error: ECONNREFUSED 127.0.0.1:5432 docker postgres")
+        pb.changeCount += 1
+        clipboard.checkClipboard()
+
+        appBox.current = SourceAppInfo(name: "Safari", bundleID: "com.apple.Safari")
+        clipboard.setQueueMode(true)
+        pb.currentContent = .text("Check docs at https://modelcontextprotocol.io/docs for MCP resources")
+        pb.changeCount += 1
+        clipboard.checkClipboard()
+        clipboard.setQueueMode(false)
+
+        pb.currentContent = .text("sk-proj-secretvalue1234567890abcdefghijklmnop")
+        pb.changeCount += 1
+        clipboard.checkClipboard()
+
+        let vault = SecretVaultManager(store: InMemorySecretVaultStore())
+        let router = AgentServerRouter(
+            clipboardManager: clipboard,
+            secretVault: vault,
+            tokenProvider: { "tok" },
+            externalMCPProviders: [memory]
+        )
+
+        func callMCP(method: String, params: [String: Any] = [:]) -> [String: Any] {
+            let payload: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": method, "params": params]
+            let body = try! JSONSerialization.data(withJSONObject: payload)
+            let req = HTTPRequest(
+                method: "POST",
+                rawTarget: "/mcp",
+                headers: ["host": "127.0.0.1:41923", "authorization": "Bearer tok"],
+                body: body
+            )
+            let resp = router.handle(req)
+            #expect(resp.statusCode == 200)
+            return (try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any]) ?? [:]
+        }
+
+        // 1. initialize advertises tools + resources
+        let initResp = callMCP(method: "initialize")
+        let caps = ((initResp["result"] as? [String: Any])?["capabilities"] as? [String: Any]) ?? [:]
+        #expect(caps["tools"] != nil)
+        #expect(caps["resources"] != nil)
+
+        // 2. get_clipboard_context ranks docker error first for query "docker postgres" and redacts latest secret
+        let ctxResp = callMCP(method: "tools/call", params: [
+            "name": "get_clipboard_context",
+            "arguments": ["query": "docker postgres", "include_queue": true]
+        ])
+        let ctxText = ((((ctxResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first)?["text"] as? String) ?? ""
+        #expect(ctxText.contains("ECONNREFUSED"))
+        #expect(ctxText.contains("modelcontextprotocol.io"))
+        #expect(!ctxText.contains("secretvalue1234567890"))
+
+        // 3. get_latest_clipboard returns redacted latest secret by default
+        let latestResp = callMCP(method: "tools/call", params: ["name": "get_latest_clipboard", "arguments": [:]])
+        let latestText = ((((latestResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first)?["text"] as? String) ?? ""
+        #expect(latestText.contains("\"redacted\" : true"))
+        #expect(!latestText.contains("secretvalue1234567890"))
+
+        // 4. resources/list includes clipboard + captures + todos resources
+        let resList = callMCP(method: "resources/list")
+        let resources = ((resList["result"] as? [String: Any])?["resources"] as? [[String: Any]]) ?? []
+        let uris = Set(resources.compactMap { $0["uri"] as? String })
+        #expect(uris.contains("claippy://clipboard/latest"))
+        #expect(uris.contains("claippy://clipboard/context"))
+        #expect(uris.contains("claippy://clipboard/queue"))
+        #expect(uris.contains("claippy://captures/recent"))
+        #expect(uris.contains("claippy://todos/open"))
+
+        // 5. resources/read returns JSON payload for claippy://clipboard/context
+        let readRes = callMCP(method: "resources/read", params: ["uri": "claippy://clipboard/context"])
+        let contents = ((readRes["result"] as? [String: Any])?["contents"] as? [[String: Any]]) ?? []
+        let readText = contents.first?["text"] as? String ?? ""
+        #expect(readText.contains("modelcontextprotocol.io"))
+        #expect(readText.contains("\"queueCount\" : 1"))
     }
 }

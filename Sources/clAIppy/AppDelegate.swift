@@ -121,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let scriptCommandProvider = ScriptCommandProvider()
     private let captureManager = CaptureManager()
     private let memoryManager = MemoryManager()
+    private let windowManagerService = WindowManagerService()
 
     private var statusItem: NSStatusItem?
     private var panel: ClipboardPanel?
@@ -139,6 +140,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         clipboardManager.onSecretDetected = { [weak self] text, _, sourceApp in
             self?.secretVaultManager.autoSaveDetectedSecret(from: text, sourceAppName: sourceApp)
         }
+        clipboardManager.onItemRecorded = { [weak self] item in
+            self?.indexClipboardItemIntoMemory(item)
+        }
+        backfillClipboardIntoMemory()
         captureManager.onAssetCaptured = { [weak self] asset in
             self?.memoryManager.indexCapturedAsset(asset)
         }
@@ -148,6 +153,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         captureManager.onGIFRecordingFinished = { [weak self] asset in
             self?.copyCapturedAssetToClipboard(asset)
             self?.openPanel(initialRoute: .visualMemory(selectedAssetID: asset.id))
+        }
+        windowManagerService.onGlobalShortcutsChanged = { [weak self] enabled in
+            self?.syncWindowGlobalHotKeys(enabled: enabled)
         }
         agentServerManager.registerExternalMCPProvider(memoryManager)
         setupCommandProviders()
@@ -226,9 +234,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         )
 
-        let windowProvider = WindowManagerProvider(targetAppProvider: { [weak self] in
-            self?.previousApp
-        })
+        let windowProvider = WindowManagerProvider(
+            service: windowManagerService,
+            targetAppProvider: { [weak self] in
+                self?.previousApp
+            },
+            onOpenWindowManager: { [weak self] in
+                self?.navigation.push(.windowManager)
+            }
+        )
 
         let captureProvider = CaptureCommandProvider(
             captureManager: captureManager,
@@ -353,6 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             clipboardManager: clipboardManager,
             captureManager: captureManager,
             memoryManager: memoryManager,
+            windowManagerService: windowManagerService,
             secretVaultManager: secretVaultManager,
             agentServerManager: agentServerManager,
             biometricAuthManager: biometricAuthManager,
@@ -370,6 +385,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onToggleGIF: { [weak self] in
                 self?.toggleGIFRecording()
+            },
+            onApplyWindowPreset: { [weak self] preset, pid in
+                self?.applyWindowPreset(preset, targetPID: pid)
+            },
+            defaultWindowTargetApp: { [weak self] in
+                self?.previousApp
             },
             onSelectItem: { [weak self] item in
                 self?.selectAndDismiss(item, redacted: false)
@@ -492,6 +513,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         hotKeyManager = manager
+        syncWindowGlobalHotKeys(enabled: windowManagerService.globalShortcutsEnabled)
+    }
+
+    private func syncWindowGlobalHotKeys(enabled: Bool) {
+        guard let hotKeyManager else { return }
+        for preset in WindowLayoutPreset.allCases {
+            guard let spec = preset.hotKeySpec else { continue }
+            if enabled {
+                hotKeyManager.register(
+                    id: spec.id,
+                    keyCode: spec.keyCode,
+                    modifiers: spec.modifiers
+                ) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.applyWindowPresetFromGlobalHotKey(preset)
+                    }
+                }
+            } else {
+                hotKeyManager.unregister(id: spec.id)
+            }
+        }
+    }
+
+    private func applyWindowPresetFromGlobalHotKey(_ preset: WindowLayoutPreset) {
+        let front = NSWorkspace.shared.frontmostApplication
+        let target = (front?.bundleIdentifier == Bundle.main.bundleIdentifier) ? previousApp : front
+        _ = windowManagerService.apply(preset: preset, to: target)
+    }
+
+    private func applyWindowPreset(_ preset: WindowLayoutPreset, targetPID: pid_t?) {
+        let result: CommandExecutionResult
+        if let targetPID {
+            result = windowManagerService.apply(preset: preset, toPID: targetPID)
+        } else {
+            result = windowManagerService.apply(preset: preset, to: previousApp)
+        }
+        handleCommandResult(result)
+    }
+
+    private func backfillClipboardIntoMemory() {
+        for item in clipboardManager.history.prefix(60) {
+            indexClipboardItemIntoMemory(item)
+        }
+    }
+
+    private func indexClipboardItemIntoMemory(_ item: ClipboardItem) {
+        guard !item.isSecret else { return }
+        let meta = ClipboardContextAnalyzer.analyze(item)
+        switch item.content {
+        case .text(let string):
+            memoryManager.indexClipboardText(
+                string,
+                id: item.id,
+                sourceApp: item.sourceAppName,
+                tags: meta.contentKinds,
+                createdAt: item.copiedAt
+            )
+        case .files(let urls):
+            memoryManager.indexClipboardFiles(
+                urls.map(\.path),
+                id: item.id,
+                sourceApp: item.sourceAppName,
+                tags: meta.contentKinds,
+                createdAt: item.copiedAt
+            )
+        case .image:
+            break
+        }
     }
 
     // MARK: - Panel Visibility & Positioning
@@ -591,7 +680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func desiredPresentationMode(for route: PaletteRoute) -> LauncherPresentationMode {
         switch route {
-        case .root, .visualMemory, .brainDump, .todosInbox:
+        case .root, .windowManager, .visualMemory, .brainDump, .todosInbox:
             return .centeredPalette
         case .menuBarHub:
             return .menuBarPopover

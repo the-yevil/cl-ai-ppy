@@ -738,7 +738,7 @@ struct ClAIppyTests {
         // tools/list
         let (_, listJSON) = try sendRPC(["jsonrpc": "2.0", "id": 2, "method": "tools/list"])
         let tools = (listJSON?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
-        #expect(tools?.count == 7)
+        #expect(tools?.count == 10)
 
         // tools/call: set_secret -> get_secret
         let (_, setJSON) = try sendRPC([

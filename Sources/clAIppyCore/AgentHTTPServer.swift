@@ -79,6 +79,14 @@ public final class AgentServerManager: ObservableObject {
         "http://127.0.0.1:\(port)"
     }
 
+    public var totalMCPToolCount: Int {
+        router.totalMCPToolCount
+    }
+
+    public var totalMCPResourceCount: Int {
+        router.totalMCPResourceCount
+    }
+
     public func registerExternalMCPProvider(_ provider: any ExternalMCPToolProvider) {
         router.registerExternalMCPProvider(provider)
     }

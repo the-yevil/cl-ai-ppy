@@ -42,6 +42,95 @@ extension MemoryManager: ExternalMCPToolProvider {
         ]
     }
 
+    public var mcpResourceDefinitions: [[String: Any]] {
+        [
+            [
+                "uri": "claippy://captures/recent",
+                "name": "Recent Screenshots & GIFs",
+                "description": "Auto-tagged screenshots and GIFs created with cl(AI)ppy, including creation timestamps, tags, file paths, and extracted OCR text.",
+                "mimeType": "application/json"
+            ],
+            [
+                "uri": "claippy://todos/open",
+                "name": "Open Todos & Suggested Reminders",
+                "description": "Active and AI-suggested todos tracked in cl(AI)ppy.",
+                "mimeType": "application/json"
+            ]
+        ]
+    }
+
+    public func semanticClipboardMatches(query: String, limit: Int) -> [(id: UUID, score: Double)] {
+        let hits = store.searchDocuments(query: query, kind: .clipboard, limit: limit)
+        return hits.compactMap { hit in
+            guard hit.document.id.hasPrefix("clip:"),
+                  let uuid = UUID(uuidString: String(hit.document.id.dropFirst(5))) else {
+                return nil
+            }
+            return (uuid, hit.score)
+        }
+    }
+
+    public func readMCPResource(uri: String) -> [String: Any]? {
+        let iso = ISO8601DateFormatter()
+
+        func jsonResource(_ payload: [String: Any]) -> [String: Any] {
+            let text: String
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                text = str
+            } else {
+                text = "{}"
+            }
+            return [
+                "contents": [
+                    [
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": text
+                    ]
+                ]
+            ]
+        }
+
+        switch uri {
+        case "claippy://captures/recent":
+            let docs = store.listDocuments(limit: 40).filter { $0.kind == .screenshot || $0.kind == .gif }
+            let rows: [[String: Any]] = docs.prefix(20).map { doc in
+                var row: [String: Any] = [
+                    "id": doc.id,
+                    "kind": doc.kind.rawValue,
+                    "title": doc.title,
+                    "tags": doc.tags,
+                    "ocrText": String(doc.body.prefix(800)),
+                    "createdAt": iso.string(from: doc.createdAt),
+                ]
+                if let path = doc.filePath { row["filePath"] = path }
+                if let app = doc.sourceApp { row["sourceApp"] = app }
+                return row
+            }
+            return jsonResource(["count": rows.count, "captures": rows])
+
+        case "claippy://todos/open":
+            let open = suggestedTodos + activeTodos
+            let rows: [[String: Any]] = open.map { todo in
+                var row: [String: Any] = [
+                    "id": todo.id.uuidString,
+                    "title": todo.title,
+                    "status": todo.status.rawValue,
+                    "tags": todo.tags,
+                    "createdAt": iso.string(from: todo.createdAt),
+                ]
+                if let due = todo.dueHint { row["dueHint"] = due }
+                if let notes = todo.notes { row["notes"] = notes }
+                return row
+            }
+            return jsonResource(["count": rows.count, "todos": rows])
+
+        default:
+            return nil
+        }
+    }
+
     public func handleMCPTool(name: String, arguments: [String: Any]) -> [String: Any]? {
         let iso = ISO8601DateFormatter()
 

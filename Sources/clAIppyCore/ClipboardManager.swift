@@ -58,6 +58,9 @@ public final class ClipboardManager: ObservableObject {
     /// Returns the Keychain Vault name under which the secret was stored.
     public var onSecretDetected: (@MainActor (_ text: String, _ secretInfo: SecretInfo, _ sourceAppName: String?) -> String?)?
 
+    /// Optional handler invoked whenever a clipboard item is recorded (for semantic/MCP indexing).
+    public var onItemRecorded: (@MainActor (_ item: ClipboardItem) -> Void)?
+
     public let maxHistory: Int
     public let maxImages: Int
     public let secretExpirationInterval: TimeInterval
@@ -509,6 +512,7 @@ public final class ClipboardManager: ObservableObject {
 
         enforceLimits()
         persistHistoryIfNeeded()
+        onItemRecorded?(item)
         return item
     }
 

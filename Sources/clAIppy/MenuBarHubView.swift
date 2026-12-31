@@ -208,6 +208,26 @@ struct MenuBarHubView: View {
                     shortcut: memoryManager.openTodoCount > 0 ? "\(memoryManager.openTodoCount)" : "Tasks",
                     action: { onOpenRoute(.todosInbox) }
                 )
+
+                FeatureTileButton(
+                    icon: "macwindow.on.rectangle",
+                    tint: .teal,
+                    title: "Window Manager",
+                    subtitle: "Halves, quarters, thirds",
+                    shortcut: "⌃⌥←→",
+                    action: { onOpenRoute(.windowManager) }
+                )
+
+                FeatureTileButton(
+                    icon: "network",
+                    tint: .cyan,
+                    title: "Agent MCP",
+                    subtitle: agentServerManager.isRunning
+                        ? "\(clipboardManager.history.count) clips · \(agentServerManager.totalMCPToolCount) tools"
+                        : "Expose clipboard to AI",
+                    shortcut: agentServerManager.isRunning ? "ON" : "MCP",
+                    action: { onOpenRoute(.vault(initialTab: "server")) }
+                )
             }
         }
     }
@@ -248,8 +268,8 @@ struct MenuBarHubView: View {
                     utilityChip(icon: "function", label: "Calc & Units") {
                         onOpenLauncher("15% of 240")
                     }
-                    utilityChip(icon: "macwindow.on.rectangle", label: "Tile Windows") {
-                        onOpenLauncher("window ")
+                    utilityChip(icon: "macwindow.on.rectangle", label: "Window Manager") {
+                        onOpenRoute(.windowManager)
                     }
                     utilityChip(icon: "terminal", label: "Scripts") {
                         onOpenLauncher("script")
@@ -420,9 +440,22 @@ struct MenuBarHubView: View {
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(asset.kind == .gif ? Color.pink : Color.purple)
                                 .frame(width: 16)
-                            Text(asset.label)
-                                .font(.system(size: 11.5))
-                                .lineLimit(1)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(asset.label)
+                                    .font(.system(size: 11.5))
+                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    Text(asset.relativeCreatedAt)
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.secondary)
+                                    if !asset.tags.isEmpty {
+                                        Text("· " + asset.tags.prefix(2).map { "#\($0)" }.joined(separator: " "))
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(.tertiary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
                             Spacer(minLength: 4)
                             Text(asset.kind == .gif ? "GIF" : "PNG")
                                 .font(.system(size: 9.5, weight: .bold, design: .rounded))

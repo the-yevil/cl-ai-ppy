@@ -222,6 +222,44 @@ struct LauncherTests {
 
         let maxFrame = WindowLayoutPreset.maximize.targetAXFrame(visibleFrame: visible, primaryScreenHeight: primaryHeight)
         #expect(maxFrame == CGRect(x: 0, y: 30, width: 1920, height: 1050))
+
+        // Quarters
+        let topLeft = WindowLayoutPreset.topLeftQuarter.targetAXFrame(visibleFrame: visible, primaryScreenHeight: primaryHeight)
+        #expect(topLeft == CGRect(x: 0, y: 30, width: 960, height: 525))
+
+        let bottomRight = WindowLayoutPreset.bottomRightQuarter.targetAXFrame(visibleFrame: visible, primaryScreenHeight: primaryHeight)
+        #expect(bottomRight == CGRect(x: 960, y: 555, width: 960, height: 525))
+
+        // Thirds + Gap
+        let leftThirdGap = WindowLayoutPreset.leftThird.targetAXFrame(visibleFrame: visible, primaryScreenHeight: primaryHeight, gap: 10)
+        #expect(leftThirdGap.origin.x == 10)
+        #expect(leftThirdGap.origin.y == 40)
+        #expect(leftThirdGap.height == 1030)
+
+        let centerThird = WindowLayoutPreset.centerThird.targetAXFrame(visibleFrame: visible, primaryScreenHeight: primaryHeight)
+        #expect(centerThird == CGRect(x: 640, y: 30, width: 640, height: 1050))
+
+        // Make Larger & Make Smaller
+        let start = CGRect(x: 300, y: 200, width: 800, height: 600)
+        let larger = WindowLayoutPreset.makeLarger.targetAXFrame(visibleFrame: visible, primaryScreenHeight: primaryHeight, currentAXFrame: start)
+        let smaller = WindowLayoutPreset.makeSmaller.targetAXFrame(visibleFrame: visible, primaryScreenHeight: primaryHeight, currentAXFrame: start)
+        #expect(larger.width > start.width && larger.height > start.height)
+        #expect(smaller.width < start.width && smaller.height < start.height)
+
+        // All Carbon HotKey IDs are unique
+        let hotKeyIDs = WindowLayoutPreset.allCases.compactMap { $0.hotKeySpec?.id }
+        #expect(Set(hotKeyIDs).count == hotKeyIDs.count)
+        #expect(hotKeyIDs.count == WindowLayoutPreset.allCases.count)
+
+        // WindowManagerService persists gap and global shortcut toggles
+        let defaults = makeEphemeralDefaults()
+        let service = WindowManagerService(userDefaults: defaults)
+        #expect(service.globalShortcutsEnabled == true)
+        service.setGlobalShortcutsEnabled(false)
+        service.setWindowGap(10)
+        let reloaded = WindowManagerService(userDefaults: defaults)
+        #expect(reloaded.globalShortcutsEnabled == false)
+        #expect(reloaded.windowGap == 10)
     }
 
     // MARK: - ScriptCommandProvider

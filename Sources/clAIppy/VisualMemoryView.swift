@@ -18,6 +18,7 @@ struct VisualMemoryView: View {
     @State private var editLabel: String = ""
     @State private var editTags: String = ""
     @State private var savedBanner: String?
+    @State private var isRetagging: Bool = false
 
     private var displayedAssets: [CapturedAsset] {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -78,6 +79,9 @@ struct VisualMemoryView: View {
             syncEditorFields()
         }
         .onChange(of: selectedAsset?.id) { _ in
+            syncEditorFields()
+        }
+        .onChange(of: selectedAsset?.tags) { _ in
             syncEditorFields()
         }
     }
@@ -171,9 +175,16 @@ struct VisualMemoryView: View {
                                     Text(asset.kind == .gif ? "GIF" : "PNG")
                                         .font(.system(size: 9, weight: .bold, design: .rounded))
                                         .foregroundStyle(isSelected ? Color.white : (asset.kind == .gif ? Color.pink : Color.accentColor))
-                                    Text(asset.dimensionsText)
+                                    Text(asset.shortCreatedAt)
                                         .font(.system(size: 9.5))
-                                        .foregroundStyle(isSelected ? Color.white.opacity(0.8) : Color.secondary)
+                                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                                        .lineLimit(1)
+                                }
+                                if !asset.tags.isEmpty {
+                                    Text(asset.tags.prefix(3).map { "#\($0)" }.joined(separator: " "))
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(isSelected ? Color.white.opacity(0.75) : Color.secondary.opacity(0.85))
+                                        .lineLimit(1)
                                 }
                             }
                             Spacer(minLength: 2)
@@ -209,6 +220,75 @@ struct VisualMemoryView: View {
                         )
                 }
 
+                // Creation timestamp & capture provenance strip
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Text("Created \(asset.formattedCreatedAt) (\(asset.relativeCreatedAt))")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if asset.createdByClaippy {
+                            Text("via cl(AI)ppy")
+                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text(asset.kind == .gif ? "GIF" : "Screenshot")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(asset.kind == .gif ? .pink : .indigo)
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text(asset.dimensionsText)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        if let duration = asset.durationSeconds, let frames = asset.frameCount {
+                            Text("·")
+                                .foregroundStyle(.tertiary)
+                            Text(String(format: "%.1fs (%d frames)", duration, frames))
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        if let app = asset.sourceAppName, !app.isEmpty {
+                            Text("·")
+                                .foregroundStyle(.tertiary)
+                            Text(app)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !asset.tags.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                ForEach(asset.tags, id: \.self) { tag in
+                                    Button {
+                                        searchQuery = tag
+                                    } label: {
+                                        Text("#\(tag)")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.primary.opacity(0.06), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Filter by #\(tag)")
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7))
+
                 // Label & Tags editor
                 VStack(alignment: .leading, spacing: 6) {
                     Text("LABEL")
@@ -218,11 +298,32 @@ struct VisualMemoryView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12))
 
-                    Text("TAGS (COMMA-SEPARATED)")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text("AUTO-TAGS (SYNCED TO FINDER & SEARCH)")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            isRetagging = true
+                            Task {
+                                await captureManager.retagAsset(id: asset.id)
+                                isRetagging = false
+                                savedBanner = "Auto-tagged & synced to Finder!"
+                                Task {
+                                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                    savedBanner = nil
+                                }
+                            }
+                        } label: {
+                            Label(isRetagging ? "Tagging…" : "Auto-Tag", systemImage: "sparkles")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                        .disabled(isRetagging)
+                    }
                     HStack(spacing: 6) {
-                        TextField("bug, ui, receipt, onboarding", text: $editTags)
+                        TextField("screenshot, claippy, 2026-12-31, code", text: $editTags)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5))
 
@@ -232,7 +333,7 @@ struct VisualMemoryView: View {
                                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                                 .filter { !$0.isEmpty }
                             captureManager.updateAsset(id: asset.id, label: editLabel, tags: parsedTags)
-                            savedBanner = "Indexed!"
+                            savedBanner = "Saved & tagged in Finder!"
                             Task {
                                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                                 savedBanner = nil

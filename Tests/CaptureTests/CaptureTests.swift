@@ -176,4 +176,82 @@ struct CaptureTests {
         let thumb = try #require(GIFEncoder.downsampleThumbnail(at: pngURL, maxPixelSize: 120))
         #expect(max(thumb.width, thumb.height) <= 120)
     }
+
+    @Test("Auto-tagging tags screenshots & GIFs with kind, claippy origin, creation date, OCR, visual labels, and Finder tags")
+    func autoTaggingAndCreationMetadata() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("autotag-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var comps = DateComponents()
+        comps.year = 2026
+        comps.month = 12
+        comps.day = 31
+        comps.hour = 14
+        comps.minute = 45
+        comps.second = 10
+        let fixedDate = Calendar(identifier: .gregorian).date(from: comps)!
+
+        let shotTags = VisionOCRService.autoSuggestTags(
+            from: "git push origin main\nhttps://github.com/the-yevil/cl-ai-ppy",
+            sourceAppName: "Terminal",
+            kind: .screenshot,
+            visualLabels: ["text", "chart"],
+            createdAt: fixedDate,
+            createdByClaippy: true
+        )
+        #expect(shotTags.contains("screenshot"))
+        #expect(shotTags.contains("claippy"))
+        #expect(shotTags.contains("2026-12-31"))
+        #expect(shotTags.contains("terminal"))
+        #expect(shotTags.contains("git"))
+        #expect(shotTags.contains("url"))
+        #expect(shotTags.contains("chart"))
+
+        let gifTags = VisionOCRService.autoSuggestTags(
+            from: "Invoice total $299 USD",
+            sourceAppName: "Safari",
+            kind: .gif,
+            visualLabels: ["document"],
+            createdAt: fixedDate,
+            createdByClaippy: true
+        )
+        #expect(gifTags.contains("gif"))
+        #expect(gifTags.contains("claippy"))
+        #expect(gifTags.contains("2026-12-31"))
+        #expect(gifTags.contains("safari"))
+        #expect(gifTags.contains("finance"))
+        #expect(gifTags.contains("document"))
+
+        // Verify PNG embeds creation metadata + Finder tags are written cleanly
+        let pngURL = tempDir.appendingPathComponent("clAIppy-screenshot-\(CapturedAsset.filenameTimestamp(for: fixedDate))-test.png")
+        try GIFEncoder.writePNG(
+            makeSolidImage(width: 64, height: 64, red: 0.1, green: 0.5, blue: 0.8),
+            to: pngURL,
+            createdAt: fixedDate,
+            description: "Created via cl(AI)ppy"
+        )
+        CaptureFileMetadata.apply(
+            to: pngURL,
+            tags: shotTags,
+            createdAt: fixedDate,
+            kind: .screenshot,
+            sourceAppName: "Terminal",
+            createdByClaippy: true
+        )
+
+        let source = try #require(CGImageSourceCreateWithURL(pngURL as CFURL, nil))
+        let props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+        let pngDict = props[kCGImagePropertyPNGDictionary] as? [CFString: Any]
+        let exifDict = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        #expect((pngDict?[kCGImagePropertyPNGSoftware] as? String) == "cl(AI)ppy")
+        let embeddedDate = (pngDict?[kCGImagePropertyPNGCreationTime] as? String)
+            ?? (exifDict?[kCGImagePropertyExifDateTimeOriginal] as? String)
+        #expect(embeddedDate?.hasPrefix("2026:12:31") == true)
+
+        let finderTags = CaptureFileMetadata.readFinderTags(at: pngURL)
+        #expect(finderTags.contains("claippy"))
+        #expect(finderTags.contains("screenshot"))
+        #expect(finderTags.contains("2026-12-31"))
+    }
 }

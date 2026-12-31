@@ -82,18 +82,56 @@ public final class MemoryManager: ObservableObject {
         refresh()
     }
 
-    public func indexClipboardText(_ text: String, id: UUID, sourceApp: String?) {
+    public func indexClipboardText(
+        _ text: String,
+        id: UUID,
+        sourceApp: String?,
+        tags: [String] = [],
+        createdAt: Date = Date()
+    ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 12 else { return }
+        guard trimmed.count >= 4 else { return }
         let title = String(trimmed.split(whereSeparator: \.isNewline).first ?? Substring(trimmed.prefix(80)))
+        var mergedTags = tags
+        if let app = sourceApp?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+            mergedTags.append(app.lowercased().replacingOccurrences(of: " ", with: "-"))
+        }
+        var seen: Set<String> = []
+        let uniqueTags = mergedTags.filter { !$0.isEmpty && seen.insert($0).inserted }
+
         let doc = MemoryDocument(
             id: "clip:\(id.uuidString)",
             kind: .clipboard,
             title: String(title.prefix(80)),
             body: String(trimmed.prefix(4000)),
-            tags: [],
+            tags: uniqueTags,
             filePath: nil,
-            sourceApp: sourceApp
+            sourceApp: sourceApp,
+            createdAt: createdAt
+        )
+        try? store.upsert(document: doc)
+        recentDocuments = store.listDocuments(limit: 120)
+    }
+
+    public func indexClipboardFiles(
+        _ paths: [String],
+        id: UUID,
+        sourceApp: String?,
+        tags: [String] = ["files"],
+        createdAt: Date = Date()
+    ) {
+        guard !paths.isEmpty else { return }
+        let firstName = URL(fileURLWithPath: paths[0]).lastPathComponent
+        let title = paths.count == 1 ? firstName : "\(firstName) + \(paths.count - 1) more"
+        let doc = MemoryDocument(
+            id: "clip:\(id.uuidString)",
+            kind: .clipboard,
+            title: title,
+            body: paths.joined(separator: "\n"),
+            tags: tags,
+            filePath: paths.first,
+            sourceApp: sourceApp,
+            createdAt: createdAt
         )
         try? store.upsert(document: doc)
         recentDocuments = store.listDocuments(limit: 120)

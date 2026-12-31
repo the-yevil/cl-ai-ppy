@@ -5,6 +5,7 @@ public enum PaletteRoute: Equatable, Sendable {
     case root
     case menuBarHub
     case clipboardHistory
+    case windowManager
     case visualMemory(selectedAssetID: UUID?)
     case brainDump
     case todosInbox

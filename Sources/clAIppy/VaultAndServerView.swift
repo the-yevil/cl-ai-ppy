@@ -436,8 +436,12 @@ struct VaultAndServerView: View {
                         .foregroundStyle(.secondary)
 
                     if agentServer.isRunning {
-                        Text("Requests handled this session: \(agentServer.requestCount)")
+                        Text("\(clipboardManager.history.count) clipboard items · \(agentServer.totalMCPToolCount) MCP tools · \(agentServer.totalMCPResourceCount) resources · \(agentServer.requestCount) reqs")
                             .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Enable above to expose \(clipboardManager.history.count) clipboard clips, visual captures, todos, and Keychain secrets over local MCP.")
+                            .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
 
@@ -515,16 +519,19 @@ struct VaultAndServerView: View {
 
                 // Endpoints & CLI Reference
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("ENDPOINTS, MCP & LOCAL CLI")
+                    Text("MCP TOOLS, RESOURCES & REST API")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
 
-                    endpointLine("POST", "/mcp", "JSON-RPC 2.0 MCP (7 tools)")
-                    endpointLine("GET", "/v1/history", "Search clipboard (?q=&app=&limit=)")
-                    endpointLine("POST", "/v1/clipboard", "Write text to clipboard")
-                    endpointLine("GET", "/v1/secrets", "List Vault secret names")
-                    endpointLine("GET/PUT/DEL", "/v1/secrets/:name", "Read, store, or delete secret")
-                    endpointLine("CLI", "clAIppy secret get", "Read directly from Keychain")
+                    endpointLine("MCP", "get_clipboard_context", "Relevant clips + metadata + queue")
+                    endpointLine("MCP", "get_latest_clipboard", "Current clipboard item & kinds")
+                    endpointLine("MCP", "search_clipboard", "Keyword / app filter over history")
+                    endpointLine("MCP", "search_memory", "Semantic clips, captures & notes")
+                    endpointLine("MCP", "list/add/complete_todo", "Manage extracted tasks")
+                    endpointLine("RES", "claippy://clipboard/*", "latest, context & queue resources")
+                    endpointLine("RES", "claippy://captures/recent", "Tagged screenshots/GIFs + OCR")
+                    endpointLine("GET", "/v1/context", "Ranked clipboard context JSON")
+                    endpointLine("CLI", "clAIppy --mcp", "Stdio bridge for AI agents")
                 }
                 .padding(10)
                 .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))

@@ -12,6 +12,7 @@ struct SettingsView: View {
     @ObservedObject var agentServerManager: AgentServerManager
     @ObservedObject var commandRegistry: CommandRegistry
     @ObservedObject var memoryManager: MemoryManager
+    @ObservedObject var windowManagerService: WindowManagerService
     @ObservedObject var state: PopoverState
 
     let onOpenIgnoredApps: () -> Void
@@ -61,10 +62,27 @@ struct SettingsView: View {
                 Divider()
                 providerToggleRow(
                     title: "Window Management",
-                    subtitle: "Tile & snap windows via Accessibility",
+                    subtitle: "Halves, quarters, thirds, multi-display & ⌃⌥ shortcuts",
                     icon: "macwindow.on.rectangle",
                     providerID: WindowManagerProvider.providerID
                 )
+                HStack {
+                    Text("Global ⌃⌥ Window Shortcuts (← → ↑ ↓ ↵ C ⌫)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { windowManagerService.globalShortcutsEnabled },
+                            set: { windowManagerService.setGlobalShortcutsEnabled($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                }
+                .padding(.leading, 24)
                 Divider()
                 HStack {
                     providerToggleRow(

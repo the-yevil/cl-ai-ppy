@@ -26,7 +26,9 @@ public enum GIFEncoder {
         frames: [GIFFrame],
         to destinationURL: URL,
         maxDimension: CGFloat = 1280,
-        loopCount: Int = 0
+        loopCount: Int = 0,
+        createdAt: Date = Date(),
+        description: String? = nil
     ) throws -> (width: Int, height: Int) {
         guard !frames.isEmpty else {
             throw CaptureError.noFramesRecorded
@@ -46,10 +48,19 @@ public enum GIFEncoder {
             throw CaptureError.encodingFailed("Could not initialize GIF destination.")
         }
 
+        let exifTimestamp = exifDateString(for: createdAt)
+        var tiffDict: [CFString: Any] = [
+            kCGImagePropertyTIFFSoftware: "cl(AI)ppy",
+            kCGImagePropertyTIFFDateTime: exifTimestamp,
+        ]
+        if let description, !description.isEmpty {
+            tiffDict[kCGImagePropertyTIFFImageDescription] = description
+        }
         let fileProperties: [CFString: Any] = [
             kCGImagePropertyGIFDictionary: [
                 kCGImagePropertyGIFLoopCount: loopCount,
             ],
+            kCGImagePropertyTIFFDictionary: tiffDict,
         ]
         CGImageDestinationSetProperties(destination, fileProperties as CFDictionary)
 
@@ -167,7 +178,12 @@ public enum GIFEncoder {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
     }
 
-    public static func writePNG(_ image: CGImage, to destinationURL: URL) throws {
+    public static func writePNG(
+        _ image: CGImage,
+        to destinationURL: URL,
+        createdAt: Date = Date(),
+        description: String? = nil
+    ) throws {
         let dir = destinationURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -180,10 +196,38 @@ public enum GIFEncoder {
             throw CaptureError.encodingFailed("Could not initialize PNG destination.")
         }
 
-        CGImageDestinationAddImage(destination, image, nil)
+        let exifTimestamp = exifDateString(for: createdAt)
+        var pngDict: [CFString: Any] = [
+            kCGImagePropertyPNGSoftware: "cl(AI)ppy",
+            kCGImagePropertyPNGCreationTime: exifTimestamp,
+            kCGImagePropertyPNGAuthor: "cl(AI)ppy",
+        ]
+        if let description, !description.isEmpty {
+            pngDict[kCGImagePropertyPNGDescription] = description
+        }
+        let imageProperties: [CFString: Any] = [
+            kCGImagePropertyPNGDictionary: pngDict,
+            kCGImagePropertyTIFFDictionary: [
+                kCGImagePropertyTIFFSoftware: "cl(AI)ppy",
+                kCGImagePropertyTIFFDateTime: exifTimestamp,
+            ],
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifDateTimeOriginal: exifTimestamp,
+                kCGImagePropertyExifDateTimeDigitized: exifTimestamp,
+            ],
+        ]
+
+        CGImageDestinationAddImage(destination, image, imageProperties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             throw CaptureError.encodingFailed("Failed to finalize PNG.")
         }
+    }
+
+    private static func exifDateString(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter.string(from: date)
     }
 
     public static func scaleIfNeeded(_ image: CGImage, maxDimension: CGFloat) -> CGImage {
