@@ -1,26 +1,58 @@
 # cl(AI)ppy Architecture & Developer Guide
 
-**cl(AI)ppy** is a pure Swift Package Manager (Swift 6 strict concurrency) macOS clipboard manager application with zero third-party dependencies.
+**cl(AI)ppy** is a modular, pure Swift 6 (strict concurrency) macOS Command Palette, Clipboard Manager, Visual Capture Suite, and Local Semantic Memory app with **zero third-party dependencies**.
 
 ---
 
 ## Package Layout
 
 ```text
-clipboard-manager/
-├── Package.swift                          # Swift 6.0 manifest (macOS 13+ deployment target)
-├── package.sh                             # Release build, .icns generation, ad-hoc signing, DMG packaging
+cl-ai-ppy/
+├── Package.swift                          # Swift 6.0 manifest (macOS 13+, 5 library targets + executable + 4 test suites)
+├── package.sh                             # Release build, .icns generation, Info.plist permissions, ad-hoc signing, DMG packaging
 ├── Assets/
 │   └── AppIcon.png                        # 1024×1024 macOS squircle master icon
 ├── Sources/
-│   ├── clAIppyCore/                       # Testable library target (zero UI coupling)
+│   ├── LauncherCore/                      # Modular Command Palette engine (zero UI coupling)
+│   │   ├── CommandModels.swift            # CommandItem, CommandAction, CommandIcon, CommandPreview, CommandSection
+│   │   ├── CommandProvider.swift          # Extensible CommandProvider protocol
+│   │   ├── FuzzyMatcher.swift             # Prefix / word-boundary / camelCase / multi-token fuzzy scorer
+│   │   ├── FrecencyStore.swift            # 7-day decaying usage frequency store
+│   │   ├── CommandRegistry.swift          # Concurrent provider fan-out, frecency boosting, per-module toggles
+│   │   ├── PaletteRoute.swift             # Typed NavigationController route stack
+│   │   └── ExternalMCPToolProvider.swift  # Decoupled protocol for registering modular MCP tools
+│   ├── UtilitiesKit/                      # Built-in Raycast-style native system utilities
+│   │   ├── AppLauncherProvider.swift      # Async /Applications indexer with launch, Reveal, Quit, Force Quit
+│   │   ├── CalculatorProvider.swift       # Safe recursive-descent math, percentages, unit & base converter
+│   │   ├── WindowManagerProvider.swift    # 10 Accessibility AXUIElement window-tiling presets
+│   │   └── ScriptCommandProvider.swift    # @claippy.* / @raycast.* script runner (fullOutput, compact, silent)
+│   ├── CaptureKit/                        # ScreenCaptureKit screenshots, Gifox-style GIFs, & Vision OCR
+│   │   ├── CaptureModels.swift            # CapturedAsset, CaptureMediaKind, GIFRecordingConfig, CaptureError
+│   │   ├── VisionOCRService.swift         # On-device VNRecognizeTextRequest OCR & heuristic auto-tagger
+│   │   ├── GIFEncoder.swift               # Native ImageIO multi-frame animated GIF & PNG encoder
+│   │   ├── RegionSelectorOverlay.swift    # Full-screen crosshair region selection HUD
+│   │   ├── ScreenCaptureService.swift     # CaptureManager (SCStream / SCScreenshotManager + metadata persistence)
+│   │   └── CaptureCommandProvider.swift   # Palette integration for screenshots, GIF recording, & Visual Memory
+│   ├── MemoryKit/                         # Local SQLite FTS5 + Embedding Semantic Memory, Voice & Todos
+│   │   ├── MemoryModels.swift             # MemoryDocument, MemorySearchHit, TodoItem, TodoStatus
+│   │   ├── LocalEmbeddingService.swift    # Apple NaturalLanguage NLEmbedding + deterministic n-gram fallback
+│   │   ├── MemoryStore.swift              # Native SQLite3 + FTS5 BM25 + Float32 cosine similarity hybrid store
+│   │   ├── LocalLLMThoughtExtractor.swift # Apple FoundationModels -> optional local Ollama -> offline rules
+│   │   ├── VoiceCaptureService.swift      # AVAudioEngine + on-device SFSpeechRecognizer dictation
+│   │   ├── RemindersBridge.swift          # EventKit 1-click export to Apple Reminders
+│   │   ├── MemoryManager.swift            # MemoryManager & MemoryCommandProvider (dedup todos + semantic search)
+│   │   └── MemoryMCPExtension.swift       # Exposes search_memory, list_todos, add_todo, complete_todo via MCP
+│   ├── clAIppyCore/                       # Clipboard manager, Secret Shield, Vault, Diff, Pipes & Agent Server
+│   │   ├── ClipboardCommandProvider.swift # Bridges ClipboardManager & Secret Shield into CommandRegistry
 │   │   ├── ClipboardItem.swift            # Models: ClipboardItem, ClipboardContent, ImagePayload
 │   │   ├── PasteboardClient.swift         # PasteboardClient protocol & SystemPasteboardClient
 │   │   ├── HistoryStore.swift             # Disk persistence (FileHistoryStore) & RetentionPeriod rules
-│   │   ├── ClipboardManager.swift         # @MainActor monitor, history, retention, Secret Shield, FIFO Queue, ignore list
+│   │   ├── ClipboardManager.swift         # @MainActor monitor, history, retention, Secret Shield, FIFO Queue
 │   │   ├── SecretDetector.swift           # Local regex secret detection & masking
 │   │   ├── SecretVault.swift              # macOS Keychain-backed SecretVaultStore & SecretVaultManager
-│   │   ├── AgentServerRouter.swift        # HTTP/1.1 parser, REST v1 router, & MCP JSON-RPC 2.0 handler
+│   │   ├── BiometricAuthManager.swift     # Touch ID / macOS password reveal gate
+│   │   ├── SecretCLI.swift                # Local `clAIppy secret` CLI subcommands
+│   │   ├── AgentServerRouter.swift        # HTTP/1.1 parser, REST v1 router, & extensible MCP JSON-RPC 2.0 handler
 │   │   ├── AgentHTTPServer.swift          # Loopback-only Network.framework NWListener & discovery file
 │   │   ├── MCPStdioBridge.swift           # Headless `clAIppy --mcp` stdio-to-HTTP JSON-RPC bridge
 │   │   ├── ClipboardDiff.swift            # LCS word/line diff engine & unified diff export
@@ -30,45 +62,53 @@ clipboard-manager/
 │   │   ├── GlobalHotKeyManager.swift      # Multi-hotkey Carbon EventHotKey wrapper
 │   │   ├── DirectPasteManager.swift       # Optional Accessibility CGEvent Cmd+V helper
 │   │   └── LaunchAtLoginManager.swift     # SMAppService.mainApp wrapper
-│   └── clAIppy/                           # Thin macOS executable UI target
-│       ├── main.swift                     # Entry point: routes `--mcp` to MCPStdioBridge or launches GUI
+│   └── clAIppy/                           # Thin macOS executable UI shell
+│       ├── main.swift                     # Routes `--mcp` / `secret` CLI or launches GUI
 │       ├── ClAIppyApp.swift               # SwiftUI App wrapper
-│       ├── AppDelegate.swift              # NSStatusItem, ClipboardPanel, hotkeys, keyboard event monitor
-│       ├── ClipboardPanel.swift           # Borderless floating NSPanel
-│       ├── ClipboardPopoverView.swift     # Main popover UI, toolbar, rows, ThumbnailCache
+│       ├── AppDelegate.swift              # NSStatusItem, dynamic panel, 5 global hotkeys, keyboard routing
+│       ├── ClipboardPanel.swift           # Borderless floating NSPanel (centered HUD & menu-bar popover modes)
+│       ├── LauncherShellView.swift        # Top-level NavigationController route router
+│       ├── CommandPaletteView.swift       # Raycast-style root launcher with split preview pane
+│       ├── ActionPanelOverlay.swift       # Searchable ⌘K Actions Panel
+│       ├── ScriptOutputView.swift         # Monospace script command output & re-run viewer
+│       ├── VisualMemoryView.swift         # Semantic screenshot/GIF gallery with inline label & tag editor
+│       ├── BrainDumpView.swift            # Voice & text brain-dump with live waveform & AI todo extraction
+│       ├── TodosInboxView.swift           # Suggested / Active / Done inbox with 1-click Apple Reminders sync
+│       ├── ClipboardPopoverView.swift     # Clipboard history UI, Queue, Stitch, Secret Shield
 │       ├── ClipboardDiffView.swift        # Inline Word/Line diff viewer
 │       ├── AITransformView.swift          # Inline on-device AI preview & preset switcher
 │       ├── IgnoredAppsView.swift          # Per-app ignore list manager
 │       ├── VaultAndServerView.swift       # Keychain Secret Vault & Agent Server management UI
-│       └── SettingsView.swift             # Storage retention, startup, Direct Paste, & privacy settings
+│       └── SettingsView.swift             # Launcher modules, Ollama fallback, retention, startup, Direct Paste
 ├── Tests/
-│   └── clAIppyTests/
-│       └── ClAIppyTests.swift             # 29 Swift Testing unit tests using mocks & in-memory stores
+│   ├── clAIppyTests/                      # 32 unit tests for Clipboard, Secret Shield, Vault, Diff, Pipes, MCP
+│   ├── LauncherTests/                     # 9 unit tests for FuzzyMatcher, Frecency, Registry, Calculator, Window, Scripts
+│   ├── CaptureTests/                      # 4 unit tests for GIFEncoder, VisionOCRService, CaptureManager, Provider
+│   └── MemoryTests/                       # 5 unit tests for Embeddings, SQLite FTS5+Vector, Thought Extractor, MCP
 └── docs/
     ├── FEATURES.md
+    ├── SCRIPT_COMMANDS.md
     └── ARCHITECTURE.md
 ```
 
 ---
 
-## Data & Event Flow
+## Module & Event Flow
 
 ```mermaid
 flowchart TD
-    PB["NSPasteboard.general\n(0.5s Timer + tolerance)"] --> PC["SystemPasteboardClient"]
-    PC -->|"Sensitive/Transient?"| SKIP1["Skip"]
-    PC -->|"Ignored App?"| SKIP2["Skip"]
-    PC -->|"File / Image / Text"| CM["ClipboardManager (@MainActor)"]
-    CM --> SD["SecretDetector\n(Mask + 60s TTL)"]
-    CM --> CT["ClipboardTransformer\n(Pipes & Color Swatch)"]
-    CM --> HIST["History (LIFO, max 50 / 15 imgs)"]
-    CM -->|"If Queue Mode ON"| QUEUE["Copy-Queue (FIFO)"]
+    HK["GlobalHotKeyManager\n⌥Space / ⌘⇧V / ⌘⇧B / ⌘⇧T / ⌘⇧G"] --> AD["AppDelegate"]
+    AD --> SHELL["LauncherShellView\n(NavigationController)"]
 
-    HK["GlobalHotKeyManager\n⌘⇧V / ⌘⇧B"] --> AD["AppDelegate"]
-    SI["NSStatusItem\n📎 + Queue Badge"] --> AD
-    AD --> PANEL["ClipboardPanel (NSPanel)"]
-    PANEL --> UI["ClipboardPopoverView\nDiff / Stitch / AI / Ignored Apps"]
-    AD -->|"On Select"| DP["DirectPasteManager\n(Reactivate + Optional ⌘V)"]
+    SHELL --> PAL["CommandPaletteView\n(CommandRegistry + ⌘K Actions)"]
+    PAL --> UTIL["UtilitiesKit\nApps · Calculator · Window Tiling · Scripts"]
+    PAL --> CLIP["clAIppyCore\nClipboard · Secret Shield · Vault · Diff · Pipes"]
+    PAL --> CAP["CaptureKit\nScreenCaptureKit · GIF Encoder · Vision OCR"]
+    PAL --> MEM["MemoryKit\nSQLite FTS5 + Embeddings · Voice · Local LLM · Todos"]
+
+    CAP -->|"Auto-OCR + Label/Tags"| MEM
+    MEM -->|"ExternalMCPToolProvider"| MCP["Loopback Agent Server\nREST + MCP (127.0.0.1:41923)"]
+    CLIP --> MCP
 ```
 
 ---

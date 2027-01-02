@@ -1,5 +1,19 @@
 import AppKit
 
+enum LauncherPresentationMode: Equatable {
+    case centeredPalette
+    case menuBarPopover
+
+    var size: NSSize {
+        switch self {
+        case .centeredPalette:
+            return NSSize(width: 680, height: 468)
+        case .menuBarPopover:
+            return NSSize(width: 432, height: 576)
+        }
+    }
+}
+
 final class ClipboardPanel: NSPanel {
     init(contentRect: NSRect) {
         super.init(

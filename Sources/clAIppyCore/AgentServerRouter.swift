@@ -1,4 +1,5 @@
 import Foundation
+import LauncherCore
 
 public struct HTTPRequest: Sendable {
     public let method: String
@@ -112,20 +113,27 @@ public struct HTTPResponse: Sendable {
 
 @MainActor
 public final class AgentServerRouter {
-    public static let serverVersion = "1.2.0"
+    public static let serverVersion = "2.0.0"
 
     private let clipboardManager: ClipboardManager
     private let secretVault: SecretVaultManager
     private let tokenProvider: @MainActor () -> String
+    private var externalMCPProviders: [any ExternalMCPToolProvider] = []
 
     public init(
         clipboardManager: ClipboardManager,
         secretVault: SecretVaultManager,
-        tokenProvider: @escaping @MainActor () -> String
+        tokenProvider: @escaping @MainActor () -> String,
+        externalMCPProviders: [any ExternalMCPToolProvider] = []
     ) {
         self.clipboardManager = clipboardManager
         self.secretVault = secretVault
         self.tokenProvider = tokenProvider
+        self.externalMCPProviders = externalMCPProviders
+    }
+
+    public func registerExternalMCPProvider(_ provider: any ExternalMCPToolProvider) {
+        externalMCPProviders.append(provider)
     }
 
     public func handle(_ request: HTTPRequest) -> HTTPResponse {
@@ -150,6 +158,10 @@ public final class AgentServerRouter {
         // 4. Dispatch REST v1 endpoints.
         if request.method == "GET" && request.path == "/v1/health" {
             return handleHealth()
+        }
+
+        if request.method == "GET" && request.path == "/v1/context" {
+            return handleClipboardContextREST(queryItems: request.queryItems)
         }
 
         if request.method == "GET" && request.path == "/v1/history" {
@@ -354,20 +366,159 @@ public final class AgentServerRouter {
         }
     }
 
-    private func serializeItem(_ item: ClipboardItem, includeRawSecret: Bool) -> [String: Any] {
+    private func handleClipboardContextREST(queryItems: [String: String]) -> HTTPResponse {
+        let query = queryItems["q"] ?? ""
+        let appFilter = queryItems["app"]
+        let typeFilter = queryItems["type"]
+        let sinceMinutes = Double(queryItems["since_minutes"] ?? "")
+        let limit = min(max(Int(queryItems["limit"] ?? "10") ?? 10, 1), 50)
+        let includeQueue = queryItems["include_queue"].map(isTruthy) ?? true
+        let includeSecrets = isTruthy(queryItems["include_secrets"])
+
+        let payload = buildClipboardContextPayload(
+            query: query,
+            appFilter: appFilter,
+            typeFilter: typeFilter,
+            sinceMinutes: sinceMinutes,
+            limit: limit,
+            includeQueue: includeQueue,
+            includeSecrets: includeSecrets
+        )
+        return .json(payload)
+    }
+
+    private func buildClipboardContextPayload(
+        query: String,
+        appFilter: String?,
+        typeFilter: String?,
+        sinceMinutes: Double?,
+        limit: Int,
+        includeQueue: Bool,
+        includeSecrets: Bool
+    ) -> [String: Any] {
+        let now = Date()
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Gather semantic clipboard scores from any registered external provider (MemoryManager).
+        var semanticScores: [UUID: Double] = [:]
+        if !trimmedQuery.isEmpty {
+            for provider in externalMCPProviders {
+                for (id, score) in provider.semanticClipboardMatches(query: trimmedQuery, limit: max(limit * 3, 25)) {
+                    semanticScores[id] = max(semanticScores[id] ?? 0, score)
+                }
+            }
+        }
+
+        let normalizedApp = appFilter?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedType = typeFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let candidates = clipboardManager.history.filter { item in
+            if let normalizedApp, !normalizedApp.isEmpty {
+                guard item.sourceAppName?.localizedCaseInsensitiveContains(normalizedApp) == true else {
+                    return false
+                }
+            }
+            if let sinceMinutes, sinceMinutes > 0 {
+                guard now.timeIntervalSince(item.copiedAt) <= sinceMinutes * 60.0 else {
+                    return false
+                }
+            }
+            if let normalizedType, !normalizedType.isEmpty, normalizedType != "all" {
+                switch (normalizedType, item.content) {
+                case ("text", .text): break
+                case ("image", .image): break
+                case ("files", .files): break
+                default: return false
+                }
+            }
+            return true
+        }
+
+        let scored: [(item: ClipboardItem, score: Double)] = candidates.compactMap { item in
+            let meta = ClipboardContextAnalyzer.analyze(item)
+            let score = ClipboardContextAnalyzer.relevanceScore(
+                for: item,
+                metadata: meta,
+                query: trimmedQuery,
+                semanticScore: semanticScores[item.id],
+                now: now
+            )
+            if !trimmedQuery.isEmpty && score <= 0 {
+                return nil
+            }
+            return (item, score)
+        }
+        .sorted { lhs, rhs in
+            if abs(lhs.score - rhs.score) > 0.001 {
+                return lhs.score > rhs.score
+            }
+            return lhs.item.copiedAt > rhs.item.copiedAt
+        }
+
+        let relevantItems = scored.prefix(limit).map { entry in
+            serializeItem(
+                entry.item,
+                includeRawSecret: includeSecrets,
+                relevanceScore: entry.score,
+                now: now
+            )
+        }
+
+        var payload: [String: Any] = [
+            "totalHistoryCount": clipboardManager.history.count,
+            "returnedCount": relevantItems.count,
+            "query": trimmedQuery,
+            "relevantItems": relevantItems,
+        ]
+
+        if let latest = clipboardManager.history.first {
+            payload["latest"] = serializeItem(latest, includeRawSecret: includeSecrets, now: now)
+        }
+
+        if includeQueue {
+            payload["queueModeEnabled"] = clipboardManager.isQueueModeEnabled
+            payload["queueCount"] = clipboardManager.queue.count
+            payload["queue"] = clipboardManager.queue.map {
+                serializeItem($0, includeRawSecret: includeSecrets, now: now)
+            }
+        }
+
+        return payload
+    }
+
+    private func serializeItem(
+        _ item: ClipboardItem,
+        includeRawSecret: Bool,
+        relevanceScore: Double? = nil,
+        now: Date = Date()
+    ) -> [String: Any] {
         let iso = ISO8601DateFormatter()
+        let meta = ClipboardContextAnalyzer.analyze(item)
         var dict: [String: Any] = [
             "id": item.id.uuidString,
             "preview": item.safePreviewTitle,
             "copiedAt": iso.string(from: item.copiedAt),
-            "isSecret": item.isSecret
+            "ageSeconds": max(0, Int(now.timeIntervalSince(item.copiedAt))),
+            "isSecret": item.isSecret,
+            "contentKinds": meta.contentKinds,
+            "lineCount": meta.lineCount,
+            "charCount": meta.charCount,
         ]
 
+        if !meta.detectedURLs.isEmpty {
+            dict["detectedURLs"] = meta.detectedURLs
+        }
+        if let relevanceScore {
+            dict["relevanceScore"] = round(relevanceScore * 1000) / 1000
+        }
         if let app = item.sourceAppName {
             dict["sourceApp"] = app
         }
         if let secretInfo = item.secretInfo {
             dict["secretKind"] = secretInfo.kindLabel
+            if let vaultedName = secretInfo.vaultedName {
+                dict["vaultedName"] = vaultedName
+            }
         }
 
         switch item.content {
@@ -420,7 +571,8 @@ public final class AgentServerRouter {
             let result: [String: Any] = [
                 "protocolVersion": "2025-03-26",
                 "capabilities": [
-                    "tools": [:]
+                    "tools": [:],
+                    "resources": [:]
                 ],
                 "serverInfo": [
                     "name": "clAIppy",
@@ -433,10 +585,11 @@ public final class AgentServerRouter {
             return .json(["jsonrpc": "2.0", "id": responseID, "result": [:]])
 
         case "tools/list":
+            let allTools = Self.mcpToolDefinitions + externalMCPProviders.flatMap(\.mcpToolDefinitions)
             return .json([
                 "jsonrpc": "2.0",
                 "id": responseID,
-                "result": ["tools": Self.mcpToolDefinitions]
+                "result": ["tools": allTools]
             ])
 
         case "tools/call":
@@ -453,6 +606,35 @@ public final class AgentServerRouter {
                 "jsonrpc": "2.0",
                 "id": responseID,
                 "result": toolResult
+            ])
+
+        case "resources/list":
+            let allResources = Self.mcpResourceDefinitions + externalMCPProviders.flatMap(\.mcpResourceDefinitions)
+            return .json([
+                "jsonrpc": "2.0",
+                "id": responseID,
+                "result": ["resources": allResources]
+            ])
+
+        case "resources/read":
+            guard let uri = params["uri"] as? String, !uri.isEmpty else {
+                return .json([
+                    "jsonrpc": "2.0",
+                    "id": responseID,
+                    "error": ["code": -32602, "message": "Missing resource 'uri'."]
+                ])
+            }
+            guard let resourceResult = readMCPResource(uri: uri) else {
+                return .json([
+                    "jsonrpc": "2.0",
+                    "id": responseID,
+                    "error": ["code": -32002, "message": "Resource not found: \(uri)"]
+                ])
+            }
+            return .json([
+                "jsonrpc": "2.0",
+                "id": responseID,
+                "result": resourceResult
             ])
 
         default:
@@ -484,6 +666,46 @@ public final class AgentServerRouter {
         }
 
         switch name {
+        case "get_clipboard_context":
+            let query = arguments["query"] as? String ?? ""
+            let app = arguments["app"] as? String
+            let typeFilter = arguments["type"] as? String
+            let sinceMinutes: Double? = {
+                if let d = arguments["since_minutes"] as? Double { return d }
+                if let i = arguments["since_minutes"] as? Int { return Double(i) }
+                return nil
+            }()
+            let limit = min(max((arguments["limit"] as? Int) ?? 10, 1), 50)
+            let includeQueue = (arguments["include_queue"] as? Bool) ?? true
+            let includeSecrets = (arguments["include_secrets"] as? Bool) ?? false
+
+            let payload = buildClipboardContextPayload(
+                query: query,
+                appFilter: app,
+                typeFilter: typeFilter,
+                sinceMinutes: sinceMinutes,
+                limit: limit,
+                includeQueue: includeQueue,
+                includeSecrets: includeSecrets
+            )
+            return jsonResult(payload)
+
+        case "get_latest_clipboard":
+            guard let latest = clipboardManager.history.first else {
+                return jsonResult(["empty": true, "message": "Clipboard history is currently empty."])
+            }
+            let includeSecrets = (arguments["include_secrets"] as? Bool) ?? false
+            return jsonResult(serializeItem(latest, includeRawSecret: includeSecrets))
+
+        case "list_clipboard_queue":
+            let includeSecrets = (arguments["include_secrets"] as? Bool) ?? false
+            let items = clipboardManager.queue.map { serializeItem($0, includeRawSecret: includeSecrets) }
+            return jsonResult([
+                "queueModeEnabled": clipboardManager.isQueueModeEnabled,
+                "count": items.count,
+                "items": items
+            ])
+
         case "search_clipboard":
             let query = arguments["query"] as? String ?? ""
             let app = arguments["app"] as? String
@@ -575,6 +797,11 @@ public final class AgentServerRouter {
             }
 
         default:
+            for provider in externalMCPProviders {
+                if let result = provider.handleMCPTool(name: name, arguments: arguments) {
+                    return result
+                }
+            }
             return textResult("Unknown tool: \(name)", isError: true)
         }
     }
@@ -599,8 +826,123 @@ public final class AgentServerRouter {
         ]
     }
 
+    private func readMCPResource(uri: String) -> [String: Any]? {
+        func jsonResource(_ payload: [String: Any]) -> [String: Any] {
+            let text: String
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+               let jsonString = String(data: data, encoding: .utf8) {
+                text = jsonString
+            } else {
+                text = "{}"
+            }
+            return [
+                "contents": [
+                    [
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": text
+                    ]
+                ]
+            ]
+        }
+
+        switch uri {
+        case "claippy://clipboard/latest":
+            guard let latest = clipboardManager.history.first else {
+                return jsonResource(["empty": true])
+            }
+            return jsonResource(serializeItem(latest, includeRawSecret: false))
+
+        case "claippy://clipboard/context":
+            let payload = buildClipboardContextPayload(
+                query: "",
+                appFilter: nil,
+                typeFilter: nil,
+                sinceMinutes: nil,
+                limit: 15,
+                includeQueue: true,
+                includeSecrets: false
+            )
+            return jsonResource(payload)
+
+        case "claippy://clipboard/queue":
+            let items = clipboardManager.queue.map { serializeItem($0, includeRawSecret: false) }
+            return jsonResource([
+                "queueModeEnabled": clipboardManager.isQueueModeEnabled,
+                "count": items.count,
+                "items": items
+            ])
+
+        default:
+            for provider in externalMCPProviders {
+                if let res = provider.readMCPResource(uri: uri) {
+                    return res
+                }
+            }
+            return nil
+        }
+    }
+
+    public var totalMCPToolCount: Int {
+        Self.mcpToolDefinitions.count + externalMCPProviders.reduce(0) { $0 + $1.mcpToolDefinitions.count }
+    }
+
+    public var totalMCPResourceCount: Int {
+        Self.mcpResourceDefinitions.count + externalMCPProviders.reduce(0) { $0 + $1.mcpResourceDefinitions.count }
+    }
+
+    private static var mcpResourceDefinitions: [[String: Any]] {
+        [
+            [
+                "uri": "claippy://clipboard/latest",
+                "name": "Latest Clipboard Item",
+                "description": "The user's current active macOS clipboard entry with detected content types, URLs, and source app (secrets redacted).",
+                "mimeType": "application/json"
+            ],
+            [
+                "uri": "claippy://clipboard/context",
+                "name": "Recent Clipboard Context",
+                "description": "Structured bundle of the 15 most recent clipboard entries with content classification, timestamps, source apps, and active Copy-Queue.",
+                "mimeType": "application/json"
+            ],
+            [
+                "uri": "claippy://clipboard/queue",
+                "name": "Clipboard Copy-Queue",
+                "description": "Items staged in cl(AI)ppy's FIFO Copy-Queue.",
+                "mimeType": "application/json"
+            ]
+        ]
+    }
+
     private static var mcpToolDefinitions: [[String: Any]] {
         [
+            makeToolDefinition(
+                name: "get_clipboard_context",
+                description: "Retrieve relevant structured context from the user's macOS clipboard (current item, semantically/lexically ranked recent clips with content kinds, extracted URLs, source apps, timestamps, and Copy-Queue). Secrets are redacted by default.",
+                properties: [
+                    "query": ["type": "string", "description": "Optional topic or keywords to rank the most relevant clipboard items (uses hybrid semantic + keyword + recency scoring)."],
+                    "app": ["type": "string", "description": "Optional source app filter (e.g., Terminal, Xcode, Safari)."],
+                    "type": ["type": "string", "description": "Optional content type filter: text, image, files, or all."],
+                    "since_minutes": ["type": "integer", "description": "Optional lookback window in minutes (e.g., 30 for clips from the last 30 minutes)."],
+                    "limit": ["type": "integer", "description": "Maximum number of relevant items to return (1-50, default 10)."],
+                    "include_queue": ["type": "boolean", "description": "Include staged Copy-Queue items (default true)."],
+                    "include_secrets": ["type": "boolean", "description": "If true, include unredacted secret values (default false)."]
+                ]
+            ),
+            makeToolDefinition(
+                name: "get_latest_clipboard",
+                description: "Return the user's current active macOS clipboard item with detected content kinds (url, json, code, error, terminal, file_path, etc.), URLs, source app, and timestamp.",
+                properties: [
+                    "include_secrets": ["type": "boolean", "description": "If true, return unredacted secret value if the latest clip is a secret (default false)."]
+                ]
+            ),
+            makeToolDefinition(
+                name: "list_clipboard_queue",
+                description: "List items currently staged in the user's FIFO Copy-Queue in cl(AI)ppy.",
+                properties: [
+                    "include_secrets": ["type": "boolean", "description": "If true, include unredacted secret text (default false)."]
+                ]
+            ),
             makeToolDefinition(
                 name: "search_clipboard",
                 description: "Search recent macOS clipboard history in cl(AI)ppy by keyword and/or source application. Detected secrets are redacted by default unless include_secrets is true.",
