@@ -1,6 +1,6 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import Foundation
-import Speech
+@preconcurrency import Speech
 
 /// On-device push-to-talk / toggle voice transcription service for zero-friction brain-dumps.
 @MainActor
@@ -80,13 +80,15 @@ public final class VoiceCaptureService: ObservableObject {
         isRecording = true
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            let transcript = result?.bestTranscription.formattedString
+            let errorMessage = error?.localizedDescription
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if let result {
-                    self.liveTranscript = result.bestTranscription.formattedString
+                if let transcript {
+                    self.liveTranscript = transcript
                 }
-                if let error, self.isRecording {
-                    self.statusMessage = error.localizedDescription
+                if let errorMessage, self.isRecording {
+                    self.statusMessage = errorMessage
                     self.stopRecordingInternal()
                 }
             }

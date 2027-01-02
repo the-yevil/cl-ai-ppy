@@ -1,7 +1,7 @@
 import CoreGraphics
 import Darwin
 import Foundation
-import Vision
+@preconcurrency import Vision
 
 public protocol OCRRecognizing: Sendable {
     func recognizeText(in cgImage: CGImage) async -> String

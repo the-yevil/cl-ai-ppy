@@ -4,7 +4,7 @@ import CoreImage
 import CoreMedia
 import Foundation
 import os
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 private let captureLog = Logger(subsystem: "com.yevvinogradov.claippy", category: "Capture")
 

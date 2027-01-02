@@ -1,4 +1,4 @@
-import EventKit
+@preconcurrency import EventKit
 import Foundation
 
 public enum RemindersBridgeError: LocalizedError, Sendable {
