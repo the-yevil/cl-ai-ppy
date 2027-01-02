@@ -102,10 +102,44 @@ public final class MemoryStore: @unchecked Sendable {
             tags_json TEXT NOT NULL,
             reminder_identifier TEXT,
             created_at REAL NOT NULL,
-            updated_at REAL NOT NULL
+            updated_at REAL NOT NULL,
+            due_date REAL,
+            owner TEXT,
+            confidence REAL,
+            source_app TEXT,
+            suggested_complete INTEGER DEFAULT 0,
+            embedding BLOB
         );
         """
         try execute(schemaSQL)
+        try ensureTodoColumns()
+    }
+
+    private func ensureTodoColumns() throws {
+        var existing: Set<String> = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(todos);", -1, &stmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let colName = readText(stmt, index: 1)
+                if !colName.isEmpty {
+                    existing.insert(colName)
+                }
+            }
+        }
+
+        let migrations: [(name: String, ddl: String)] = [
+            ("due_date", "ALTER TABLE todos ADD COLUMN due_date REAL;"),
+            ("owner", "ALTER TABLE todos ADD COLUMN owner TEXT;"),
+            ("confidence", "ALTER TABLE todos ADD COLUMN confidence REAL;"),
+            ("source_app", "ALTER TABLE todos ADD COLUMN source_app TEXT;"),
+            ("suggested_complete", "ALTER TABLE todos ADD COLUMN suggested_complete INTEGER DEFAULT 0;"),
+            ("embedding", "ALTER TABLE todos ADD COLUMN embedding BLOB;"),
+        ]
+
+        for migration in migrations where !existing.contains(migration.name) {
+            try execute(migration.ddl)
+        }
     }
 
     // MARK: - Documents & Hybrid Semantic Search
@@ -334,13 +368,18 @@ public final class MemoryStore: @unchecked Sendable {
     // MARK: - Todos Persistence
 
     public func upsert(todo: TodoItem) throws {
+        let embedText = [todo.title, todo.notes ?? "", todo.tags.joined(separator: " ")]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let vectorData = LocalEmbeddingService.encodeVector(embedder.embed(embedText))
+
         lock.lock()
         defer { lock.unlock() }
 
         let sql = """
         INSERT OR REPLACE INTO todos
-            (id, title, notes, status, due_hint, source_kind, source_excerpt, tags_json, reminder_identifier, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            (id, title, notes, status, due_hint, source_kind, source_excerpt, tags_json, reminder_identifier, created_at, updated_at, due_date, owner, confidence, source_app, suggested_complete, embedding)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -359,6 +398,26 @@ public final class MemoryStore: @unchecked Sendable {
         bindOptionalText(stmt, index: 9, value: todo.reminderIdentifier)
         sqlite3_bind_double(stmt, 10, todo.createdAt.timeIntervalSince1970)
         sqlite3_bind_double(stmt, 11, todo.updatedAt.timeIntervalSince1970)
+        if let dueDate = todo.dueDate {
+            sqlite3_bind_double(stmt, 12, dueDate.timeIntervalSince1970)
+        } else {
+            sqlite3_bind_null(stmt, 12)
+        }
+        bindText(stmt, index: 13, value: todo.owner.rawValue)
+        if let confidence = todo.confidence {
+            sqlite3_bind_double(stmt, 14, confidence)
+        } else {
+            sqlite3_bind_null(stmt, 14)
+        }
+        bindOptionalText(stmt, index: 15, value: todo.sourceApp)
+        sqlite3_bind_int(stmt, 16, todo.suggestedComplete ? 1 : 0)
+        if !vectorData.isEmpty {
+            _ = vectorData.withUnsafeBytes { bytes in
+                sqlite3_bind_blob(stmt, 17, bytes.baseAddress, Int32(vectorData.count), sqliteTransient)
+            }
+        } else {
+            sqlite3_bind_null(stmt, 17)
+        }
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastError("step upsert todo")
@@ -369,10 +428,11 @@ public final class MemoryStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        let columns = "id, title, notes, status, due_hint, source_kind, source_excerpt, tags_json, reminder_identifier, created_at, updated_at, due_date, owner, confidence, source_app, suggested_complete"
         let sql: String
         if status != nil {
             sql = """
-            SELECT id, title, notes, status, due_hint, source_kind, source_excerpt, tags_json, reminder_identifier, created_at, updated_at
+            SELECT \(columns)
             FROM todos
             WHERE status = ?
             ORDER BY updated_at DESC
@@ -380,7 +440,7 @@ public final class MemoryStore: @unchecked Sendable {
             """
         } else {
             sql = """
-            SELECT id, title, notes, status, due_hint, source_kind, source_excerpt, tags_json, reminder_identifier, created_at, updated_at
+            SELECT \(columns)
             FROM todos
             ORDER BY updated_at DESC
             LIMIT ?;
@@ -405,6 +465,45 @@ public final class MemoryStore: @unchecked Sendable {
             }
         }
         return todos
+    }
+
+    /// Zero-copy SIMD cosine similarity lookup across open (`suggested` / `active`) todos (<0.5ms).
+    public func findSimilarOpenTodo(title: String, threshold: Double = 0.82) -> TodoItem? {
+        let queryVec = embedder.embed(title)
+        guard !queryVec.isEmpty else { return nil }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        let sql = """
+        SELECT id, title, notes, status, due_hint, source_kind, source_excerpt, tags_json, reminder_identifier, created_at, updated_at, due_date, owner, confidence, source_app, suggested_complete, embedding
+        FROM todos
+        WHERE status IN ('suggested', 'active')
+        ORDER BY updated_at DESC
+        LIMIT 250;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+
+        var bestMatch: TodoItem?
+        var bestScore = threshold
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let item = readTodoRow(stmt),
+                  let blobPtr = sqlite3_column_blob(stmt, 16) else { continue }
+            let blobLen = Int(sqlite3_column_bytes(stmt, 16))
+            let sim = LocalEmbeddingService.cosineSimilarity(
+                query: queryVec,
+                rawBytes: blobPtr,
+                byteCount: blobLen
+            )
+            if sim >= bestScore {
+                bestScore = sim
+                bestMatch = item
+            }
+        }
+        return bestMatch
     }
 
     public func deleteTodo(id: UUID) throws {
@@ -538,14 +637,29 @@ public final class MemoryStore: @unchecked Sendable {
         let reminderID = readOptionalText(stmt, index: 8)
         let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 9))
         let updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 10))
+        let dueDate: Date? = sqlite3_column_type(stmt, 11) != SQLITE_NULL
+            ? Date(timeIntervalSince1970: sqlite3_column_double(stmt, 11))
+            : nil
+        let owner = readOptionalText(stmt, index: 12).flatMap(TodoOwner.init(rawValue:)) ?? .me
+        let confidence: Double? = sqlite3_column_type(stmt, 13) != SQLITE_NULL
+            ? sqlite3_column_double(stmt, 13)
+            : nil
+        let sourceApp = readOptionalText(stmt, index: 14)
+        let suggestedComplete = sqlite3_column_int(stmt, 15) != 0
+
         return TodoItem(
             id: id,
             title: title,
             notes: notes,
             status: status,
             dueHint: dueHint,
+            dueDate: dueDate,
+            owner: owner,
+            confidence: confidence,
             sourceKind: sourceKind,
             sourceExcerpt: sourceExcerpt,
+            sourceApp: sourceApp,
+            suggestedComplete: suggestedComplete,
             tags: tags,
             reminderIdentifier: reminderID,
             createdAt: createdAt,

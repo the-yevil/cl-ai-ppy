@@ -5,22 +5,37 @@ struct TodosInboxView: View {
     enum FilterTab: String, CaseIterable, Identifiable {
         case suggested = "Suggested"
         case active = "Active"
+        case waiting = "Waiting"
         case completed = "Done"
         var id: String { rawValue }
     }
 
     @ObservedObject var memoryManager: MemoryManager
     let onOpenBrainDump: () -> Void
+    let onOpenAmbientSettings: (() -> Void)?
     let onBack: () -> Void
 
     @State private var selectedTab: FilterTab = .suggested
     @State private var newTodoTitle: String = ""
     @State private var feedbackMessage: String?
 
+    init(
+        memoryManager: MemoryManager,
+        onOpenBrainDump: @escaping () -> Void,
+        onOpenAmbientSettings: (() -> Void)? = nil,
+        onBack: @escaping () -> Void
+    ) {
+        self.memoryManager = memoryManager
+        self.onOpenBrainDump = onOpenBrainDump
+        self.onOpenAmbientSettings = onOpenAmbientSettings
+        self.onBack = onBack
+    }
+
     private var visibleTodos: [TodoItem] {
         switch selectedTab {
         case .suggested: return memoryManager.suggestedTodos
         case .active: return memoryManager.activeTodos
+        case .waiting: return memoryManager.waitingOnTodos
         case .completed: return memoryManager.completedTodos
         }
     }
@@ -83,13 +98,24 @@ struct TodosInboxView: View {
             Picker("", selection: $selectedTab) {
                 Text("Suggested (\(memoryManager.suggestedTodos.count))").tag(FilterTab.suggested)
                 Text("Active (\(memoryManager.activeTodos.count))").tag(FilterTab.active)
+                Text("Waiting (\(memoryManager.waitingOnTodos.count))").tag(FilterTab.waiting)
                 Text("Done (\(memoryManager.completedTodos.count))").tag(FilterTab.completed)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 320)
+            .frame(maxWidth: 390)
 
             Spacer()
+
+            if let onOpenAmbientSettings {
+                Button(action: onOpenAmbientSettings) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Always-On Quiet Assistant Settings")
+            }
 
             Button(action: onOpenBrainDump) {
                 Label("Brain-Dump", systemImage: "waveform")
@@ -146,16 +172,45 @@ struct TodosInboxView: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(todo.title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .strikethrough(todo.status == .completed)
-                    .foregroundStyle(todo.status == .completed ? .secondary : .primary)
+                HStack(spacing: 6) {
+                    Text(todo.title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .strikethrough(todo.status == .completed)
+                        .foregroundStyle(todo.status == .completed ? .secondary : .primary)
+
+                    if todo.suggestedComplete && todo.status == .active {
+                        Button {
+                            memoryManager.toggleComplete(todo)
+                        } label: {
+                            Text("Confirm Done?")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
 
                 HStack(spacing: 6) {
+                    if todo.owner == .waitingOn {
+                        Text("Waiting On")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.purple)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.purple.opacity(0.12), in: Capsule())
+                    }
                     if let due = todo.dueHint, !due.isEmpty {
                         Label(due, systemImage: "clock")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.orange)
+                    }
+                    if let app = todo.sourceApp, !app.isEmpty {
+                        Text(app)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
                     }
                     if todo.reminderIdentifier != nil {
                         Label("In Reminders", systemImage: "bell.fill")
@@ -163,7 +218,7 @@ struct TodosInboxView: View {
                             .foregroundStyle(.green)
                     }
                     if !todo.tags.isEmpty {
-                        Text(todo.tags.map { "#\($0)" }.joined(separator: " "))
+                        Text(todo.tags.prefix(3).map { "#\($0)" }.joined(separator: " "))
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
@@ -171,6 +226,21 @@ struct TodosInboxView: View {
             }
 
             Spacer(minLength: 6)
+
+            if todo.status == .active {
+                Menu {
+                    Button("Snooze 15m") { memoryManager.snoozeTodo(id: todo.id, seconds: 15 * 60) }
+                    Button("Snooze 1h") { memoryManager.snoozeTodo(id: todo.id, seconds: 3600) }
+                    Button("Snooze Tomorrow") { memoryManager.snoozeTodo(id: todo.id, seconds: 24 * 3600) }
+                } label: {
+                    Image(systemName: "zzz")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 18)
+                .help("Snooze deadline")
+            }
 
             if todo.status != .completed && todo.reminderIdentifier == nil {
                 Button {

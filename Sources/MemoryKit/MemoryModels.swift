@@ -6,6 +6,8 @@ public enum MemoryDocumentKind: String, Codable, Equatable, Sendable, CaseIterab
     case thought
     case voiceNote
     case clipboard
+    case ambientTyping
+    case ambientMeeting
 
     public var displayName: String {
         switch self {
@@ -14,6 +16,8 @@ public enum MemoryDocumentKind: String, Codable, Equatable, Sendable, CaseIterab
         case .thought: return "Thought"
         case .voiceNote: return "Voice Note"
         case .clipboard: return "Clipboard"
+        case .ambientTyping: return "Ambient Context"
+        case .ambientMeeting: return "Meeting Digest"
         }
     }
 
@@ -24,6 +28,8 @@ public enum MemoryDocumentKind: String, Codable, Equatable, Sendable, CaseIterab
         case .thought: return "brain.head.profile"
         case .voiceNote: return "waveform"
         case .clipboard: return "doc.on.clipboard"
+        case .ambientTyping: return "keyboard"
+        case .ambientMeeting: return "person.2.wave.2"
         }
     }
 }
@@ -100,14 +106,31 @@ public enum TodoStatus: String, Codable, Equatable, Sendable, CaseIterable {
     case dismissed
 }
 
+public enum TodoOwner: String, Codable, Equatable, Sendable, CaseIterable {
+    case me
+    case waitingOn
+
+    public var displayLabel: String {
+        switch self {
+        case .me: return "Mine"
+        case .waitingOn: return "Waiting On"
+        }
+    }
+}
+
 public struct TodoItem: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public var title: String
     public var notes: String?
     public var status: TodoStatus
     public var dueHint: String?
+    public var dueDate: Date?
+    public var owner: TodoOwner
+    public var confidence: Double?
     public let sourceKind: MemoryDocumentKind
     public let sourceExcerpt: String?
+    public var sourceApp: String?
+    public var suggestedComplete: Bool
     public var tags: [String]
     public var reminderIdentifier: String?
     public let createdAt: Date
@@ -119,8 +142,13 @@ public struct TodoItem: Identifiable, Codable, Equatable, Sendable {
         notes: String? = nil,
         status: TodoStatus = .suggested,
         dueHint: String? = nil,
+        dueDate: Date? = nil,
+        owner: TodoOwner = .me,
+        confidence: Double? = nil,
         sourceKind: MemoryDocumentKind = .thought,
         sourceExcerpt: String? = nil,
+        sourceApp: String? = nil,
+        suggestedComplete: Bool = false,
         tags: [String] = [],
         reminderIdentifier: String? = nil,
         createdAt: Date = Date(),
@@ -131,11 +159,42 @@ public struct TodoItem: Identifiable, Codable, Equatable, Sendable {
         self.notes = notes
         self.status = status
         self.dueHint = dueHint
+        self.dueDate = dueDate
+        self.owner = owner
+        self.confidence = confidence
         self.sourceKind = sourceKind
         self.sourceExcerpt = sourceExcerpt
+        self.sourceApp = sourceApp
+        self.suggestedComplete = suggestedComplete
         self.tags = tags
         self.reminderIdentifier = reminderIdentifier
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, notes, status, dueHint, dueDate, owner, confidence
+        case sourceKind, sourceExcerpt, sourceApp, suggestedComplete
+        case tags, reminderIdentifier, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes)
+        status = try c.decodeIfPresent(TodoStatus.self, forKey: .status) ?? .suggested
+        dueHint = try c.decodeIfPresent(String.self, forKey: .dueHint)
+        dueDate = try c.decodeIfPresent(Date.self, forKey: .dueDate)
+        owner = try c.decodeIfPresent(TodoOwner.self, forKey: .owner) ?? .me
+        confidence = try c.decodeIfPresent(Double.self, forKey: .confidence)
+        sourceKind = try c.decodeIfPresent(MemoryDocumentKind.self, forKey: .sourceKind) ?? .thought
+        sourceExcerpt = try c.decodeIfPresent(String.self, forKey: .sourceExcerpt)
+        sourceApp = try c.decodeIfPresent(String.self, forKey: .sourceApp)
+        suggestedComplete = try c.decodeIfPresent(Bool.self, forKey: .suggestedComplete) ?? false
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        reminderIdentifier = try c.decodeIfPresent(String.self, forKey: .reminderIdentifier)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 }

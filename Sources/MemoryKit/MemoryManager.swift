@@ -16,6 +16,10 @@ public final class MemoryManager: ObservableObject {
     @Published public private(set) var isExtractingThoughts: Bool = false
     @Published public var llmConfig: LocalLLMConfig
 
+    public var ambientDigestProvider: (@MainActor () -> [AmbientDigestSummary])?
+    public var onTodoAcceptedWithDeadline: (@MainActor (TodoItem) -> Void)?
+    public var onTodoDeadlineCleared: (@MainActor (UUID) -> Void)?
+
     public let store: MemoryStore
     public let voiceService: VoiceCaptureService
     private let remindersBridge: RemindersBridge
@@ -196,7 +200,15 @@ public final class MemoryManager: ObservableObject {
     }
 
     public var activeTodos: [TodoItem] {
-        todos.filter { $0.status == .active }
+        todos.filter { $0.status == .active && $0.owner == .me }
+    }
+
+    public var waitingOnTodos: [TodoItem] {
+        todos.filter { ($0.status == .active || $0.status == .suggested) && $0.owner == .waitingOn }
+    }
+
+    public var suggestedCompletionTodos: [TodoItem] {
+        todos.filter { $0.status == .active && $0.suggestedComplete }
     }
 
     public var completedTodos: [TodoItem] {
@@ -204,7 +216,97 @@ public final class MemoryManager: ObservableObject {
     }
 
     public var openTodoCount: Int {
-        suggestedTodos.count + activeTodos.count
+        todos.filter { $0.status == .suggested || $0.status == .active }.count
+    }
+
+    /// Inserts or merges an ambient-synthesized action item using vector cosine similarity (>= 0.82) + token dedup.
+    /// Returns `(todo, isNewlyInserted)`.
+    @discardableResult
+    public func upsertAmbientTodo(
+        title: String,
+        owner: TodoOwner,
+        dueDate: Date?,
+        dueHint: String?,
+        confidence: Double,
+        sourceKind: MemoryDocumentKind,
+        sourceExcerpt: String?,
+        sourceApp: String?,
+        tags: [String]
+    ) -> (todo: TodoItem, isNew: Bool) {
+        if var existing = store.findSimilarOpenTodo(title: title, threshold: 0.82)
+            ?? findTokenDuplicateOpenTodo(title) {
+            var changed = false
+            if existing.dueDate == nil, let dueDate {
+                existing.dueDate = dueDate
+                changed = true
+            }
+            if existing.dueHint == nil, let dueHint {
+                existing.dueHint = dueHint
+                changed = true
+            }
+            if let confidenceCurr = existing.confidence {
+                if confidence > confidenceCurr {
+                    existing.confidence = confidence
+                    changed = true
+                }
+            } else {
+                existing.confidence = confidence
+                changed = true
+            }
+            if changed {
+                existing.updatedAt = Date()
+                try? store.upsert(todo: existing)
+                refresh()
+            }
+            return (existing, false)
+        }
+
+        let created = TodoItem(
+            title: title,
+            notes: nil,
+            status: .suggested,
+            dueHint: dueHint,
+            dueDate: dueDate,
+            owner: owner,
+            confidence: confidence,
+            sourceKind: sourceKind,
+            sourceExcerpt: sourceExcerpt,
+            sourceApp: sourceApp,
+            suggestedComplete: false,
+            tags: tags
+        )
+        try? store.upsert(todo: created)
+        refresh()
+        return (created, true)
+    }
+
+    public func markSuggestedComplete(todoID: UUID) -> TodoItem? {
+        guard let idx = todos.firstIndex(where: { $0.id == todoID && $0.status == .active }) else {
+            return nil
+        }
+        var updated = todos[idx]
+        guard !updated.suggestedComplete else { return nil }
+        updated.suggestedComplete = true
+        updated.updatedAt = Date()
+        try? store.upsert(todo: updated)
+        refresh()
+        return updated
+    }
+
+    public func snoozeTodo(id: UUID, seconds: TimeInterval) {
+        guard let existing = todos.first(where: { $0.id == id }) else { return }
+        var updated = existing
+        let newDue = Date().addingTimeInterval(seconds)
+        updated.dueDate = newDue
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d, h:mm a"
+        updated.dueHint = formatter.string(from: newDue)
+        updated.updatedAt = Date()
+        try? store.upsert(todo: updated)
+        refresh()
+        if updated.status == .active {
+            onTodoAcceptedWithDeadline?(updated)
+        }
     }
 
     @discardableResult
@@ -229,27 +331,39 @@ public final class MemoryManager: ObservableObject {
         updated.updatedAt = Date()
         try? store.upsert(todo: updated)
         refresh()
+        if updated.dueDate != nil {
+            onTodoAcceptedWithDeadline?(updated)
+        }
     }
 
     public func toggleComplete(_ todo: TodoItem) {
         var updated = todo
         updated.status = (todo.status == .completed) ? .active : .completed
+        updated.suggestedComplete = false
         updated.updatedAt = Date()
         try? store.upsert(todo: updated)
         refresh()
+        if updated.status == .completed {
+            onTodoDeadlineCleared?(updated.id)
+        } else if updated.dueDate != nil {
+            onTodoAcceptedWithDeadline?(updated)
+        }
     }
 
     public func dismissTodo(_ todo: TodoItem) {
         var updated = todo
         updated.status = .dismissed
+        updated.suggestedComplete = false
         updated.updatedAt = Date()
         try? store.upsert(todo: updated)
         refresh()
+        onTodoDeadlineCleared?(updated.id)
     }
 
     public func deleteTodo(_ todo: TodoItem) {
         try? store.deleteTodo(id: todo.id)
         refresh()
+        onTodoDeadlineCleared?(todo.id)
     }
 
     public func exportToAppleReminders(_ todo: TodoItem) async throws {
@@ -263,25 +377,29 @@ public final class MemoryManager: ObservableObject {
     }
 
     private func isDuplicateTodoTitle(_ candidate: String) -> Bool {
+        findTokenDuplicateOpenTodo(candidate) != nil
+    }
+
+    private func findTokenDuplicateOpenTodo(_ candidate: String) -> TodoItem? {
         let candidateTokens = normalizedTokenSet(candidate)
-        guard !candidateTokens.isEmpty else { return true }
+        guard !candidateTokens.isEmpty else { return todos.first }
 
         for existing in todos where existing.status == .suggested || existing.status == .active {
             if existing.title.caseInsensitiveCompare(candidate) == .orderedSame {
-                return true
+                return existing
             }
             let existingTokens = normalizedTokenSet(existing.title)
             let overlap = candidateTokens.intersection(existingTokens).count
             let union = candidateTokens.union(existingTokens).count
             let minSize = min(candidateTokens.count, existingTokens.count)
             if union > 0 && Double(overlap) / Double(union) >= 0.72 {
-                return true
+                return existing
             }
             if minSize >= 2 && overlap == minSize {
-                return true
+                return existing
             }
         }
-        return false
+        return nil
     }
 
     private func normalizedTokenSet(_ text: String) -> Set<String> {
@@ -306,17 +424,20 @@ public final class MemoryCommandProvider: CommandProvider, @unchecked Sendable {
     private let onOpenBrainDump: @MainActor @Sendable () -> Void
     private let onOpenTodos: @MainActor @Sendable () -> Void
     private let onOpenVisualMemory: @MainActor @Sendable (UUID?) -> Void
+    private let onOpenAmbientAssistant: (@MainActor @Sendable () -> Void)?
 
     public init(
         memoryManager: MemoryManager,
         onOpenBrainDump: @escaping @MainActor @Sendable () -> Void,
         onOpenTodos: @escaping @MainActor @Sendable () -> Void,
-        onOpenVisualMemory: @escaping @MainActor @Sendable (UUID?) -> Void
+        onOpenVisualMemory: @escaping @MainActor @Sendable (UUID?) -> Void,
+        onOpenAmbientAssistant: (@MainActor @Sendable () -> Void)? = nil
     ) {
         self.memoryManager = memoryManager
         self.onOpenBrainDump = onOpenBrainDump
         self.onOpenTodos = onOpenTodos
         self.onOpenVisualMemory = onOpenVisualMemory
+        self.onOpenAmbientAssistant = onOpenAmbientAssistant
     }
 
     public func results(for query: String) async -> [CommandItem] {
@@ -466,6 +587,63 @@ public final class MemoryCommandProvider: CommandProvider, @unchecked Sendable {
                     }
                 )
             )
+        }
+
+        if let ambientHandler = onOpenAmbientAssistant {
+            let ambientKeywords = ["ambient", "always on", "assistant", "quiet", "meeting", "digest", "mute", "background"]
+            if trimmed.isEmpty {
+                items.append(
+                    CommandItem(
+                        id: "memory.ambientAssistant",
+                        providerID: id,
+                        sectionTitle: "Thoughts & Todos",
+                        title: "Always-On Quiet Assistant",
+                        subtitle: "Ambient commitment synthesis, meeting auto-detect & interruption controls",
+                        keywords: ambientKeywords,
+                        icon: .sfSymbol("sparkles"),
+                        badge: "⌘⇧M",
+                        score: 115,
+                        primaryAction: CommandAction(
+                            id: "memory.ambientAssistant.open",
+                            title: "Open Assistant Controls",
+                            icon: "sparkles",
+                            shortcutDisplay: "↵"
+                        ) {
+                            ambientHandler()
+                            return .keepOpen(toast: nil)
+                        }
+                    )
+                )
+            } else if let m = FuzzyMatcher.bestScore(
+                query: trimmed,
+                title: "Always-On Quiet Assistant",
+                subtitle: "Ambient commitment synthesis, meeting auto-detect & digest",
+                keywords: ambientKeywords
+            ) {
+                items.append(
+                    CommandItem(
+                        id: "memory.ambientAssistant",
+                        providerID: id,
+                        sectionTitle: "Thoughts & Todos",
+                        title: "Always-On Quiet Assistant",
+                        subtitle: "Ambient commitment synthesis, meeting auto-detect & interruption controls",
+                        keywords: ambientKeywords,
+                        icon: .sfSymbol("sparkles"),
+                        badge: "⌘⇧M",
+                        score: m.score,
+                        matchedTitleOffsets: m.titleOffsets,
+                        primaryAction: CommandAction(
+                            id: "memory.ambientAssistant.open",
+                            title: "Open Assistant Controls",
+                            icon: "sparkles",
+                            shortcutDisplay: "↵"
+                        ) {
+                            ambientHandler()
+                            return .keepOpen(toast: nil)
+                        }
+                    )
+                )
+            }
         }
 
         // 2. Inline Semantic Search across Visual Memory & Thoughts (computed off MainActor)

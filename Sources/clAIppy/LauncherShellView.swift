@@ -11,6 +11,7 @@ struct LauncherShellView: View {
     @ObservedObject var clipboardManager: ClipboardManager
     @ObservedObject var captureManager: CaptureManager
     @ObservedObject var memoryManager: MemoryManager
+    @ObservedObject var ambientCoordinator: AmbientAssistantCoordinator
     @ObservedObject var windowManagerService: WindowManagerService
     @ObservedObject var secretVaultManager: SecretVaultManager
     @ObservedObject var agentServerManager: AgentServerManager
@@ -61,6 +62,7 @@ struct LauncherShellView: View {
                     clipboardManager: clipboardManager,
                     captureManager: captureManager,
                     memoryManager: memoryManager,
+                    ambientCoordinator: ambientCoordinator,
                     agentServerManager: agentServerManager,
                     onOpenLauncher: onOpenLauncherWithQuery,
                     onOpenRoute: { route in
@@ -102,6 +104,21 @@ struct LauncherShellView: View {
                     onCompleteStitch: onCompleteStitch,
                     onClearHistory: onClearHistory,
                     onQuit: onQuit
+                )
+
+            case .ambientAssistant:
+                AmbientSettingsView(
+                    coordinator: ambientCoordinator,
+                    voiceListener: ambientCoordinator.voiceListener,
+                    typingObserver: ambientCoordinator.typingObserver,
+                    memoryManager: memoryManager,
+                    onOpenTodos: {
+                        navigation.push(.todosInbox)
+                    },
+                    onBack: {
+                        navigation.pop()
+                        state.focusTrigger = UUID()
+                    }
                 )
 
             case .windowManager:
@@ -147,6 +164,9 @@ struct LauncherShellView: View {
                     memoryManager: memoryManager,
                     onOpenBrainDump: {
                         navigation.push(.brainDump)
+                    },
+                    onOpenAmbientSettings: {
+                        navigation.push(.ambientAssistant)
                     },
                     onBack: {
                         navigation.pop()
@@ -244,6 +264,9 @@ struct LauncherShellView: View {
                     onOpenVaultServer: {
                         state.vaultDraft = nil
                         navigation.push(.vault(initialTab: "server"))
+                    },
+                    onOpenAmbientAssistant: {
+                        navigation.push(.ambientAssistant)
                     },
                     onOpenScriptsFolder: onOpenScriptsFolder,
                     onBack: {

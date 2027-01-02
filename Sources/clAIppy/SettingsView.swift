@@ -17,6 +17,7 @@ struct SettingsView: View {
 
     let onOpenIgnoredApps: () -> Void
     let onOpenVaultServer: () -> Void
+    let onOpenAmbientAssistant: () -> Void
     let onOpenScriptsFolder: () -> Void
     let onBack: () -> Void
 
@@ -494,6 +495,24 @@ struct SettingsView: View {
             sectionTitle("Privacy & Agent Access")
 
             VStack(spacing: 4) {
+                Button(action: onOpenAmbientAssistant) {
+                    HStack {
+                        Label("Always-On Quiet Assistant", systemImage: "sparkles")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Text("Sensors & Digest")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+
                 Button(action: onOpenIgnoredApps) {
                     HStack {
                         Label("Ignored Apps", systemImage: "nosign")

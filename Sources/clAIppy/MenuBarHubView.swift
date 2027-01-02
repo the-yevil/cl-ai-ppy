@@ -18,6 +18,7 @@ struct MenuBarHubView: View {
     @ObservedObject var clipboardManager: ClipboardManager
     @ObservedObject var captureManager: CaptureManager
     @ObservedObject var memoryManager: MemoryManager
+    @ObservedObject var ambientCoordinator: AmbientAssistantCoordinator
     @ObservedObject var agentServerManager: AgentServerManager
 
     let onOpenLauncher: (String) -> Void
@@ -89,6 +90,24 @@ struct MenuBarHubView: View {
                         .background(Color.red, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                } else if ambientCoordinator.config.isEnabled {
+                    Button {
+                        onOpenRoute(.ambientAssistant)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(ambientCoordinator.isPaused ? Color.secondary : (ambientCoordinator.voiceListener.isMicTapActive ? Color.orange : Color.green))
+                                .frame(width: 6, height: 6)
+                            Text(ambientCoordinator.isPaused ? "Paused" : (ambientCoordinator.voiceListener.isMicTapActive ? "Mic Active" : "Quiet On"))
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Always-On Quiet Assistant controls")
                 } else if agentServerManager.isRunning {
                     Button {
                         onOpenRoute(.vault(initialTab: "server"))
@@ -262,6 +281,9 @@ struct MenuBarHubView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
+                    utilityChip(icon: "sparkles", label: "Quiet Assistant") {
+                        onOpenRoute(.ambientAssistant)
+                    }
                     utilityChip(icon: "square.grid.2x2", label: "Apps") {
                         onOpenLauncher("")
                     }

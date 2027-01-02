@@ -122,6 +122,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let captureManager = CaptureManager()
     private let memoryManager = MemoryManager()
     private let windowManagerService = WindowManagerService()
+    private let notificationDeliverer = SystemNotificationDeliverer()
+    private let ambientNudgePanel = AmbientNudgePanelController()
+    private lazy var ambientCoordinator = AmbientAssistantCoordinator(
+        memoryManager: memoryManager,
+        secretFilter: SecretDetectorFilterAdapter(),
+        windowContextProvider: ActiveWindowContextAdapter(),
+        notificationDeliverer: notificationDeliverer
+    )
 
     private var statusItem: NSStatusItem?
     private var panel: ClipboardPanel?
@@ -142,10 +150,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         clipboardManager.onItemRecorded = { [weak self] item in
             self?.indexClipboardItemIntoMemory(item)
+            if !item.isSecret, case .text(let text) = item.content {
+                self?.ambientCoordinator.ingestClipboardText(
+                    text,
+                    sourceApp: item.sourceAppName,
+                    bundleID: item.sourceAppBundleID
+                )
+            }
         }
         backfillClipboardIntoMemory()
         captureManager.onAssetCaptured = { [weak self] asset in
             self?.memoryManager.indexCapturedAsset(asset)
+            self?.ambientCoordinator.ingestCapturedAsset(asset)
         }
         captureManager.onAssetUpdated = { [weak self] asset in
             self?.memoryManager.indexCapturedAsset(asset)
@@ -153,6 +169,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         captureManager.onGIFRecordingFinished = { [weak self] asset in
             self?.copyCapturedAssetToClipboard(asset)
             self?.openPanel(initialRoute: .visualMemory(selectedAssetID: asset.id))
+        }
+        ambientCoordinator.onPresentNudge = { [weak self] nudge in
+            guard let self else { return }
+            self.ambientNudgePanel.show(
+                nudge: nudge,
+                onAccept: { [weak self] in
+                    self?.ambientCoordinator.acceptActiveNudge()
+                },
+                onOpenInbox: { [weak self] in
+                    self?.ambientCoordinator.dismissActiveNudge()
+                    self?.openPanel(initialRoute: .todosInbox)
+                },
+                onDismiss: { [weak self] in
+                    self?.ambientCoordinator.dismissActiveNudge()
+                }
+            )
+        }
+        ambientCoordinator.onDismissNudge = { [weak self] in
+            self?.ambientNudgePanel.hide()
         }
         windowManagerService.onGlobalShortcutsChanged = { [weak self] enabled in
             self?.syncWindowGlobalHotKeys(enabled: enabled)
@@ -217,6 +252,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         removeEventMonitors()
         hotKeyManager?.unregisterAll()
+        ambientNudgePanel.hide()
+        ambientCoordinator.stopAll()
         agentServerManager.stop()
         clipboardManager.stopMonitoring()
     }
@@ -270,6 +307,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onOpenVisualMemory: { [weak self] assetID in
                 self?.navigation.push(.visualMemory(selectedAssetID: assetID))
+            },
+            onOpenAmbientAssistant: { [weak self] in
+                self?.navigation.push(.ambientAssistant)
             }
         )
 
@@ -301,19 +341,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func observeStatusBarIndicators() {
-        Publishers.CombineLatest4(
-            clipboardManager.$isQueueModeEnabled,
-            clipboardManager.$queue,
-            captureManager.$isRecordingGIF,
-            captureManager.$recordingElapsedSeconds
+        Publishers.CombineLatest(
+            Publishers.CombineLatest4(
+                clipboardManager.$isQueueModeEnabled,
+                clipboardManager.$queue,
+                captureManager.$isRecordingGIF,
+                captureManager.$recordingElapsedSeconds
+            ),
+            Publishers.CombineLatest(
+                memoryManager.$todos,
+                ambientCoordinator.voiceListener.$isMicTapActive
+            )
         )
         .receive(on: RunLoop.main)
-        .sink { [weak self] isQueueMode, queue, isRecordingGIF, elapsed in
+        .sink { [weak self] primary, secondary in
+            let (isQueueMode, queue, isRecordingGIF, elapsed) = primary
+            let (todos, isMicActive) = secondary
+            let suggestedCount = todos.filter { $0.status == .suggested }.count
             self?.updateStatusItemBadge(
                 isQueueMode: isQueueMode,
                 count: queue.count,
                 isRecordingGIF: isRecordingGIF,
-                gifElapsed: elapsed
+                gifElapsed: elapsed,
+                suggestedTodoCount: suggestedCount,
+                isAmbientMicActive: isMicActive
             )
         }
         .store(in: &cancellables)
@@ -337,7 +388,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isQueueMode: Bool,
         count: Int,
         isRecordingGIF: Bool,
-        gifElapsed: TimeInterval
+        gifElapsed: TimeInterval,
+        suggestedTodoCount: Int = 0,
+        isAmbientMicActive: Bool = false
     ) {
         guard let button = statusItem?.button else { return }
         if isRecordingGIF {
@@ -350,6 +403,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if isQueueMode {
             button.title = " Q"
             button.toolTip = "cl(AI)ppy — Queue Mode active (copy items to enqueue)"
+        } else if isAmbientMicActive {
+            button.title = suggestedTodoCount > 0 ? " 🎙\(suggestedTodoCount)" : " 🎙"
+            button.toolTip = "cl(AI)ppy — Ambient Mic Active (⌘⇧M to mute)"
+        } else if suggestedTodoCount > 0 {
+            button.title = " ·\(suggestedTodoCount)"
+            button.toolTip = "cl(AI)ppy — \(suggestedTodoCount) suggested action \(suggestedTodoCount == 1 ? "item" : "items") ready to review"
         } else {
             button.title = ""
             button.toolTip = "cl(AI)ppy · Launcher (⌥Space) · Clipboard (⌘⇧V) · Brain-Dump (⌘⇧T) · GIF (⌘⇧G)"
@@ -367,6 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             clipboardManager: clipboardManager,
             captureManager: captureManager,
             memoryManager: memoryManager,
+            ambientCoordinator: ambientCoordinator,
             windowManagerService: windowManagerService,
             secretVaultManager: secretVaultManager,
             agentServerManager: agentServerManager,
@@ -509,6 +569,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.toggleGIFRecording()
+            }
+        }
+
+        // Cmd+Shift+M: Instant Global Mute / Unmute for Ambient Voice Listener
+        manager.register(
+            id: 6,
+            keyCode: UInt32(kVK_ANSI_M),
+            modifiers: UInt32(cmdKey | shiftKey)
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.ambientCoordinator.voiceListener.toggleMute()
+                let muted = self.ambientCoordinator.voiceListener.isMuted
+                self.popoverState.showToast(muted ? "Ambient mic muted" : "Ambient mic unmuted")
             }
         }
 
@@ -680,7 +754,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func desiredPresentationMode(for route: PaletteRoute) -> LauncherPresentationMode {
         switch route {
-        case .root, .windowManager, .visualMemory, .brainDump, .todosInbox:
+        case .root, .windowManager, .ambientAssistant, .visualMemory, .brainDump, .todosInbox:
             return .centeredPalette
         case .menuBarHub:
             return .menuBarPopover

@@ -106,8 +106,18 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
-echo "Ad-hoc signing ${APP_NAME}.app..."
-codesign --force --deep --sign - "${APP_BUNDLE}"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [ -z "${SIGN_IDENTITY}" ]; then
+    DETECTED_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/clAIppy|Developer ID Application|Apple Development/ {print $2; exit}' || true)"
+    if [ -n "${DETECTED_ID}" ]; then
+        SIGN_IDENTITY="${DETECTED_ID}"
+    else
+        SIGN_IDENTITY="-"
+    fi
+fi
+
+echo "Signing ${APP_NAME}.app with identity '${SIGN_IDENTITY}'..."
+codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
 
 echo "Creating ${DMG_NAME}..."
 ln -s /Applications "${DMG_STAGING}/Applications"

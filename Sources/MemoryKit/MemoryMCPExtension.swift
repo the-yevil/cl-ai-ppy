@@ -39,6 +39,13 @@ extension MemoryManager: ExternalMCPToolProvider {
                 ],
                 required: ["id"]
             ),
+            makeTool(
+                name: "get_ambient_digest",
+                description: "Retrieve cl(AI)ppy's Always-On Quiet Assistant digest: AI-synthesized commitments, suggested todos, tasks with deadlines, items waiting on other people, suggested completions, and recent meeting/daily wrap-ups.",
+                properties: [
+                    "include_completed": ["type": "boolean", "description": "Include recently completed items (default false)."],
+                ]
+            ),
         ]
     }
 
@@ -54,6 +61,12 @@ extension MemoryManager: ExternalMCPToolProvider {
                 "uri": "claippy://todos/open",
                 "name": "Open Todos & Suggested Reminders",
                 "description": "Active and AI-suggested todos tracked in cl(AI)ppy.",
+                "mimeType": "application/json"
+            ],
+            [
+                "uri": "claippy://assistant/digest",
+                "name": "Always-On Assistant Digest",
+                "description": "Synthesized action items, upcoming deadlines, waiting-on commitments, and recent meeting digests.",
                 "mimeType": "application/json"
             ]
         ]
@@ -125,6 +138,9 @@ extension MemoryManager: ExternalMCPToolProvider {
                 return row
             }
             return jsonResource(["count": rows.count, "todos": rows])
+
+        case "claippy://assistant/digest":
+            return jsonResource(buildAmbientDigestPayload(includeCompleted: false))
 
         default:
             return nil
@@ -214,9 +230,59 @@ extension MemoryManager: ExternalMCPToolProvider {
             }
             return jsonText(["status": "completed", "id": uuid.uuidString])
 
+        case "get_ambient_digest":
+            let includeCompleted = (arguments["include_completed"] as? Bool) ?? false
+            return jsonText(buildAmbientDigestPayload(includeCompleted: includeCompleted))
+
         default:
             return nil
         }
+    }
+
+    private func buildAmbientDigestPayload(includeCompleted: Bool) -> [String: Any] {
+        let iso = ISO8601DateFormatter()
+        func serializeTodo(_ t: TodoItem) -> [String: Any] {
+            var d: [String: Any] = [
+                "id": t.id.uuidString,
+                "title": t.title,
+                "status": t.status.rawValue,
+                "owner": t.owner.rawValue,
+                "sourceKind": t.sourceKind.rawValue,
+                "suggestedComplete": t.suggestedComplete,
+                "tags": t.tags,
+                "createdAt": iso.string(from: t.createdAt),
+            ]
+            if let dueHint = t.dueHint { d["dueHint"] = dueHint }
+            if let dueDate = t.dueDate { d["dueDate"] = iso.string(from: dueDate) }
+            if let conf = t.confidence { d["confidence"] = round(conf * 100) / 100 }
+            if let app = t.sourceApp { d["sourceApp"] = app }
+            if let excerpt = t.sourceExcerpt { d["sourceExcerpt"] = excerpt }
+            return d
+        }
+
+        let digests = (ambientDigestProvider?() ?? []).map { dg -> [String: Any] in
+            [
+                "id": dg.id.uuidString,
+                "kind": dg.kind,
+                "title": dg.title,
+                "summary": dg.summary,
+                "actionItemCount": dg.actionItemIDs.count,
+                "waitingOnCount": dg.waitingOnCount,
+                "createdAt": iso.string(from: dg.createdAt),
+            ]
+        }
+
+        var payload: [String: Any] = [
+            "suggestedTodos": suggestedTodos.map(serializeTodo),
+            "activeTodos": activeTodos.map(serializeTodo),
+            "waitingOnOthers": waitingOnTodos.map(serializeTodo),
+            "suggestedCompletions": suggestedCompletionTodos.map(serializeTodo),
+            "recentDigests": digests,
+        ]
+        if includeCompleted {
+            payload["completedTodos"] = completedTodos.prefix(20).map(serializeTodo)
+        }
+        return payload
     }
 
     private func makeTool(
